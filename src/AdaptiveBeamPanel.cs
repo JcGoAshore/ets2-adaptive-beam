@@ -666,13 +666,13 @@ namespace AdaptiveBeamPanel
                 return;
             }
             if (line.IndexOf("ready: enabled=1", StringComparison.Ordinal) >= 0)
-                Balloon("随动已启用", "插件已就绪：开灯后打方向即可（F8 可临时关闭）");
+                Balloon("随动已启用", "插件已就绪。建议把【近光+远光+射灯】全部打开后按 F9 标定一次，这样各组灯都能独立跟随。");
             else if (line.IndexOf("ready: enabled=0", StringComparison.Ordinal) >= 0)
                 Balloon("随动处于关闭状态", "请在面板勾选「启用随动」或按 F8 打开");
             else if (line.IndexOf("calibrate: using", StringComparison.Ordinal) >= 0)
             {
                 _lastFailToast = DateTime.MinValue;
-                Balloon("标定成功", "已锁定你的车灯，打方向时光束会跟着转");
+                Balloon("标定成功", "已锁定你的车灯。近光/远光/射灯之后可各自开关、独立跟随；还有哪组没识别到，就把那组灯打开后按 F9 补上。");
             }
             else if (line.IndexOf("toggle: enabled=1", StringComparison.Ordinal) >= 0)
                 Balloon("已开启", "车灯随动已开启");
@@ -681,10 +681,10 @@ namespace AdaptiveBeamPanel
             else if (line.IndexOf("units invalidated", StringComparison.Ordinal) >= 0)
                 Balloon("车辆变化", "正在重新标定，请停车等几秒");
             else if (line.IndexOf("recalibration requested", StringComparison.Ordinal) >= 0)
-                Balloon("重新标定", "请停车、开近光、别动方向盘");
+                Balloon("重新标定", "请停车、把要用的灯（近光/远光/射灯）打开、别动方向盘，等 15~20 秒");
             else if (line.IndexOf("nothing stands out", StringComparison.Ordinal) >= 0)
                 FailToast("标定失败：没找到你的车灯",
-                    "请确认：①在驾驶状态 ②已开近光灯 ③停车不动。10 秒后自动重试。");
+                    "请确认：①在驾驶状态 ②把近光+远光+射灯全部打开 ③停车、方向盘别动。10 秒后自动重试，也可按 F9 立即重标。");
             else if (line.IndexOf("scene is moving", StringComparison.Ordinal) >= 0)
                 FailToast("标定暂停：画面在动",
                     "雨滴/车流让画面一直在变。请停稳、别动方向盘，它会自己重试。");
