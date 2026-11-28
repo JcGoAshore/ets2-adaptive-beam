@@ -1,0 +1,627 @@
+// ETS2AdaptiveBeam - in-process plugin DLL for Euro Truck Simulator 2 1.62
+// Place in: <game>\bin\win_x64\plugins\   (game loads it automatically)
+//
+// Reads steering from the SCS telemetry shared memory and rotates the head-light
+// beam groups of the player's vehicle every frame.
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+#include <math.h>
+#include <vector>
+#include <algorithm>
+#include <string>
+
+static const float kAngleTag = 65.0f;
+static const float kAspectTag = 2.0f;
+static const int   kRangeOff = 0x60;
+static const int   kGroupOff = 0x20;
+static const int   kGroupStride = 0xB8;
+static const int   kGroupsPerUnit = 5;
+static const int   kSteerOffset = 0x3BC;
+static const int   kMaxGroups = 600;
+
+// beam group: base points at the start of a beam group (its rot fields are at base+0x20)
+struct Group
+{
+    unsigned long long base;
+    float rotL[3];
+    float rotR[3];
+};
+
+struct Unit
+{
+    Group groups[kGroupsPerUnit];
+};
+
+static volatile LONG g_run = 1;
+static HANDLE        g_thread = NULL;
+static HMODULE       g_self = NULL;
+
+static float  g_maxYaw = 22.0f;
+static float  g_smooth = 0.25f;
+static int    g_enabled = 1;
+static int    g_hotkey = VK_F8;
+static int    g_recalKey = VK_F9;
+static int    g_dryrun = 0;
+static int    g_groupsMask = 0x1F;   // bit0 low, bit1 high, bit2 front aux, bit3 roof, bit4 front-roof
+static int    g_verbose = 1;
+static bool   g_wasEnabled = true;
+static char   g_ini[MAX_PATH];
+static FILETIME g_iniStamp = { 0, 0 };
+
+static std::vector<Unit> g_units;
+static HANDLE g_map = NULL;
+static const BYTE* g_shm = NULL;
+
+static void LoadSettings();
+static void ReloadIfChanged();
+static bool ApplyYaw(const Unit& u, float yaw);
+static float ReadSteering();
+
+// ---------------------------------------------------------------- logging
+
+static void Log(const char* fmt, ...)
+{
+    if (!g_verbose) return;
+    char path[MAX_PATH];
+    lstrcpynA(path, g_ini, MAX_PATH);
+    char* dot = strrchr(path, '.');
+    if (dot) lstrcpyA(dot, ".log");
+    FILE* f = fopen(path, "a");
+    if (!f) return;
+    SYSTEMTIME st; GetLocalTime(&st);
+    fprintf(f, "%02d:%02d:%02d ", st.wHour, st.wMinute, st.wSecond);
+    va_list ap; va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fprintf(f, "\n");
+    fclose(f);
+}
+
+// ---------------------------------------------------------------- ini
+
+static bool ReadIniBool(const char* key, int def)
+{
+    return GetPrivateProfileIntA("beam", key, def, g_ini) != 0;
+}
+
+static float ReadIniFloat(const char* key, float def)
+{
+    char buf[64];
+    GetPrivateProfileStringA("beam", key, "", buf, sizeof(buf), g_ini);
+    if (!buf[0]) return def;
+    return (float)atof(buf);
+}
+
+// "groups=11111" (low,high,front,roof,front-roof). Also accepts a plain int.
+static int ReadGroupsMask()
+{
+    char buf[32];
+    GetPrivateProfileStringA("beam", "groups", "", buf, sizeof(buf), g_ini);
+    if (!buf[0]) return 0x1F;
+    int mask = 0, n = 0;
+    for (char* p = buf; *p && n < kGroupsPerUnit; ++p)
+    {
+        if (*p == '1') { mask |= (1 << n); n++; }
+        else if (*p == '0') { n++; }
+    }
+    if (n == 0)
+    {
+        int v = atoi(buf);
+        if (v > 0 && v <= 0x1F) return v;
+        return 0x1F;
+    }
+    return mask ? mask : 0x1F;
+}
+
+static void WriteDefaults()
+{
+    char buf[32];
+    if (GetPrivateProfileIntA("beam", "maxyaw", -1, g_ini) < 0)
+    {
+        sprintf_s(buf, "%.1f", g_maxYaw);
+        WritePrivateProfileStringA("beam", "maxyaw", buf, g_ini);
+        sprintf_s(buf, "%.2f", g_smooth);
+        WritePrivateProfileStringA("beam", "smooth", buf, g_ini);
+        WritePrivateProfileStringA("beam", "enabled", "1", g_ini);
+        sprintf_s(buf, "%d", (int)VK_F8);
+        WritePrivateProfileStringA("beam", "hotkey", buf, g_ini);
+        sprintf_s(buf, "%d", (int)VK_F9);
+        WritePrivateProfileStringA("beam", "recalhotkey", buf, g_ini);
+    }
+}
+
+// ---------------------------------------------------------------- memory scan
+
+static bool ReadFloats(unsigned long long addr, float* out, int count)
+{
+    __try
+    {
+        memcpy(out, (const void*)addr, (size_t)count * sizeof(float));
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+static void WriteFloats(unsigned long long addr, const float* v, int count)
+{
+    __try
+    {
+        memcpy((void*)addr, v, (size_t)count * sizeof(float));
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+}
+
+// Fills rotL/rotR of one group; returns false if the group does not look valid.
+static bool FillGroup(Group& g)
+{
+    float rotL[3], rotR[3];
+    if (!ReadFloats(g.base + kGroupOff, rotL, 3)) return false;
+    if (!ReadFloats(g.base + kGroupOff + 12, rotR, 3)) return false;
+    if (fabsf(rotL[0]) > 60 || fabsf(rotL[1]) > 60 || fabsf(rotL[2]) > 60) return false;
+    if (fabsf(rotR[0]) > 60 || fabsf(rotR[1]) > 60 || fabsf(rotR[2]) > 60) return false;
+    memcpy(g.rotL, rotL, sizeof(rotL));
+    memcpy(g.rotR, rotR, sizeof(rotR));
+    return true;
+}
+
+// Rotates a unit by yaw degrees, always relative to the calibrated base angles.
+// Rotates a unit by yaw degrees using the given group mask (relative to calibrated base angles).
+static bool ApplyYawMasked(const Unit& u, float yaw, int mask)
+{
+    bool ok = true;
+    for (int i = 0; i < kGroupsPerUnit; i++)
+    {
+        if ((mask & (1 << i)) == 0) continue;
+        const Group& g = u.groups[i];
+        if (!g.base) { ok = false; continue; }
+        float l[3] = { g.rotL[0], g.rotL[1] + yaw, g.rotL[2] };
+        float r[3] = { g.rotR[0], g.rotR[1] + yaw, g.rotR[2] };
+        WriteFloats(g.base + kGroupOff, l, 3);
+        WriteFloats(g.base + kGroupOff + 12, r, 3);
+    }
+    return ok;
+}
+
+// Rotates a unit by yaw degrees, always relative to the calibrated base angles.
+static bool ApplyYaw(const Unit& u, float yaw)
+{
+    return ApplyYawMasked(u, yaw, g_groupsMask);
+}
+
+// Collects all beam-group addresses in the process.
+static void ScanGroups(std::vector<unsigned long long>& out)
+{
+    out.clear();
+    unsigned long long addr = 0;
+    MEMORY_BASIC_INFORMATION mbi;
+    int regionIdx = 0;
+    while (VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi)) == sizeof(mbi))
+    {
+        unsigned long long base = (unsigned long long)mbi.BaseAddress;
+        unsigned long long size = (unsigned long long)mbi.RegionSize;
+        bool ok = mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE &&
+                  mbi.Protect != PAGE_NOACCESS && (mbi.Protect & PAGE_GUARD) == 0 &&
+                  size <= (8ull << 20) && size > 0x80;
+        if (ok)
+        {
+            __try
+            {
+                const BYTE* p = (const BYTE*)base;
+                for (unsigned long long off = kRangeOff; off + 12 <= size; off += 4)
+                {
+                    // fast reject on the (65.0, 2.0) pair
+                    if (*(const DWORD*)(p + off + 4) != 0x42820000u) continue;
+                    if (*(const DWORD*)(p + off + 8) != 0x40000000u) continue;
+                    float range = *(const float*)(p + off);
+                    if (range < 40.0f || range > 400.0f) continue;
+                    unsigned long long gb = base + off - kRangeOff;
+                    Group g; g.base = gb;
+                    if (!FillGroup(g)) continue;
+                    out.push_back(gb);
+                    if ((int)out.size() >= kMaxGroups) break;
+                }
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+            }
+            if ((++regionIdx % 96) == 0) Sleep(1);   // stay out of the render thread's way
+        }
+        addr = base + size;
+        if (addr <= base) break;
+        if ((int)out.size() >= kMaxGroups) break;
+    }
+}
+
+static bool UnitValid(const Unit& u)
+{
+    for (int i = 0; i < kGroupsPerUnit; i++)
+    {
+        if (!u.groups[i].base) return false;
+        float v[3];
+        if (!ReadFloats(u.groups[i].base + kRangeOff, v, 3)) return false;
+        if (v[0] < 40.0f || v[0] > 400.0f) return false;
+        if (v[1] != kAngleTag || v[2] != kAspectTag) return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------- screen sample
+
+static double ScreenBrightness()
+{
+    HDC dc = GetDC(NULL);
+    if (!dc) return 0;
+    int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+    int cw = w * 50 / 100, ch = h * 30 / 100;
+    int x0 = w * 15 / 100, y0 = h * 45 / 100;
+
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = CreateCompatibleBitmap(dc, cw, ch);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    BitBlt(mem, 0, 0, cw, ch, dc, x0, y0, SRCCOPY);
+
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = cw;
+    bi.bmiHeader.biHeight = -ch;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    static std::vector<BYTE> buf;
+    buf.resize((size_t)cw * ch * 4);
+    GetDIBits(mem, bmp, 0, ch, buf.data(), &bi, DIB_RGB_COLORS);
+
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(NULL, dc);
+
+    double sum = 0; long n = 0;
+    for (size_t i = 0; i + 3 < buf.size(); i += 32)
+    {
+        sum += (buf[i] + buf[i + 1] + buf[i + 2]) / 3.0;
+        n++;
+    }
+    return n ? sum / n : 0;
+}
+
+// ---------------------------------------------------------------- calibration
+
+static void ClearUnits()
+{
+    // put every rotated group back before dropping the list
+    for (size_t i = 0; i < g_units.size(); i++) ApplyYaw(g_units[i], 0.0f);
+    g_units.clear();
+}
+
+static bool SceneStable(double& base)
+{
+    double s[3];
+    for (int i = 0; i < 3; i++)
+    {
+        s[i] = ScreenBrightness();
+        Sleep(120);
+    }
+    double mx = s[0], mn = s[0];
+    for (int i = 1; i < 3; i++) { if (s[i] > mx) mx = s[i]; if (s[i] < mn) mn = s[i]; }
+    base = (s[0] + s[1] + s[2]) / 3.0;
+    return (mx - mn) < 0.7;
+}
+
+static void Calibrate()
+{
+    std::vector<unsigned long long> groups;
+    ScanGroups(groups);
+    int units = (int)(groups.size() / kGroupsPerUnit);
+    Log("calibrate: %d groups, %d units", (int)groups.size(), units);
+    if (units <= 0) return;
+
+    if (g_dryrun)
+    {
+        Log("calibrate: DRYRUN mode - scanning only, no memory writes");
+        for (int u = 0; u < units && u < 8; u++)
+        {
+            float v[kGroupsPerUnit][3];
+            bool ok = true;
+            for (int i = 0; i < kGroupsPerUnit; i++)
+                if (!ReadFloats(groups[u * kGroupsPerUnit + i] + kRangeOff, v[i], 3)) ok = false;
+            if (ok)
+                Log("  unit %d ranges: %.0f %.0f %.0f %.0f %.0f", u,
+                    v[0][0], v[1][0], v[2][0], v[3][0], v[4][0]);
+        }
+        Log("calibrate: DRYRUN steering sample = %.3f", ReadSteering());
+        return;
+    }
+
+    double base = 0;
+    if (!SceneStable(base))
+    {
+        Log("calibrate: scene is moving, will retry (no writes done)");
+        return;
+    }
+
+    struct Cand { int idx; double delta; };
+    std::vector<Cand> cands;
+    std::vector<Unit> tested;
+    int unstable = 0;
+
+    for (int u = 0; u < units; u++)
+    {
+        Unit t;
+        ZeroMemory(&t, sizeof(t));
+        bool ok = true;
+        for (int i = 0; i < kGroupsPerUnit; i++)
+        {
+            t.groups[i].base = groups[u * kGroupsPerUnit + i];
+            if (!FillGroup(t.groups[i])) { ok = false; break; }
+        }
+        if (!ok) continue;
+
+        double b0 = ScreenBrightness();
+        ApplyYawMasked(t, 40.0f, 0x1F);
+        Sleep(140);
+        double b1 = ScreenBrightness();
+        ApplyYawMasked(t, 0.0f, 0x1F);
+        Sleep(90);
+        double b2 = ScreenBrightness();
+
+        double drift = fabs(b0 - b2);
+        if (drift > 1.2) { unstable++; continue; }   // scene changed under us, discard sample
+        double local = (b0 + b2) * 0.5;
+        double delta = fabs(b1 - local);
+
+        Cand c; c.idx = (int)tested.size(); c.delta = delta;
+        cands.push_back(c);
+        tested.push_back(t);
+    }
+
+    Log("calibrate: %d samples, %d unstable", (int)cands.size(), unstable);
+    if (cands.empty()) return;
+    if (unstable > cands.size() / 2)
+    {
+        Log("calibrate: too unstable, retry later");
+        return;
+    }
+
+    // keep only units that stand out from the noise floor
+    std::vector<double> ds;
+    for (size_t i = 0; i < cands.size(); i++) ds.push_back(cands[i].delta);
+    std::sort(ds.begin(), ds.end());
+    double median = ds[ds.size() / 2];
+
+    g_units.clear();
+    std::vector<Cand> sorted = cands;
+    std::sort(sorted.begin(), sorted.end(), [](const Cand& a, const Cand& b) { return a.delta > b.delta; });
+    int taken = 0;
+    for (size_t i = 0; i < sorted.size() && taken < 2; i++)
+    {
+        double d = sorted[i].delta;
+        if (d < 0.8) break;
+        if (i > 0 && d < median * 3.0) break;      // must clearly exceed the noise floor
+        g_units.push_back(tested[sorted[i].idx]);
+        Log("calibrate: unit idx %d delta=%.2f (median %.2f)", sorted[i].idx, d, median);
+        taken++;
+    }
+
+    if (g_units.empty())
+    {
+        Log("calibrate: nothing stands out (best %.2f, median %.2f), retry later",
+            sorted.empty() ? 0.0 : sorted[0].delta, median);
+        return;
+    }
+    Log("calibrate: using %d unit(s)", (int)g_units.size());
+}
+
+// ---------------------------------------------------------------- shm steering
+
+static bool OpenShm()
+{
+    if (g_shm) return true;
+    if (!g_map) g_map = OpenFileMappingW(FILE_MAP_READ, FALSE, L"SCSTelemetry");
+    if (!g_map) return false;
+    g_shm = (const BYTE*)MapViewOfFile(g_map, FILE_MAP_READ, 0, 0, 16384);
+    return g_shm != NULL;
+}
+
+static float ReadSteering()
+{
+    if (!OpenShm() || !g_shm) return 0.0f;
+    float v;
+    __try
+    {
+        v = *(const float*)(g_shm + kSteerOffset);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return 0.0f;
+    }
+    if (v < -1.0f) v = -1.0f;
+    if (v > 1.0f) v = 1.0f;
+    return v;
+}
+
+// ---------------------------------------------------------------- worker
+
+static DWORD WINAPI Worker(LPVOID)
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    Log("plugin thread started (pid=%lu)", GetCurrentProcessId());
+    Sleep(8000);   // let the game finish loading before touching anything
+    int fails = 0;
+    while (InterlockedCompareExchange(&g_run, 1, 1))
+    {
+        if (GetAsyncKeyState(g_hotkey) & 0x8000)
+        {
+            g_enabled = !g_enabled;
+            Log("toggle: enabled=%d", g_enabled);
+            if (!g_enabled) for (size_t i = 0; i < g_units.size(); i++) ApplyYaw(g_units[i], 0.0f);
+            Sleep(300);
+        }
+        if (GetAsyncKeyState(g_recalKey) & 0x8000)
+        {
+            Log("manual recalibration requested");
+            ClearUnits();
+            Sleep(300);
+        }
+        if (!g_enabled)
+        {
+            if (g_wasEnabled)
+            {
+                g_wasEnabled = false;
+                for (size_t i = 0; i < g_units.size(); i++) ApplyYaw(g_units[i], 0.0f);   // restore
+                Log("disabled, beams restored");
+            }
+            Sleep(150);
+            continue;
+        }
+        g_wasEnabled = true;
+
+        if (g_units.empty())
+        {
+            Calibrate();
+            if (g_units.empty())
+            {
+                fails++;
+                int wait = 8000 + fails * 4000;
+                if (wait > 60000) wait = 60000;
+                Sleep(wait);
+            }
+            else
+            {
+                fails = 0;
+                Sleep(300);
+            }
+            continue;
+        }
+
+        bool valid = true;
+        for (size_t i = 0; i < g_units.size(); i++)
+            if (!UnitValid(g_units[i])) { valid = false; break; }
+        if (!valid)
+        {
+            Log("units invalidated, recalibrating");
+            ClearUnits();
+            Sleep(300);
+            continue;
+        }
+
+        float cur = 0.0f;
+        DWORD lastReload = GetTickCount();
+        while (InterlockedCompareExchange(&g_run, 1, 1) && g_enabled)
+        {
+            if (GetTickCount() - lastReload > 1000)
+            {
+                lastReload = GetTickCount();
+                ReloadIfChanged();
+            }
+            float steer = ReadSteering();
+            cur += (steer * g_maxYaw - cur) * g_smooth;
+            for (size_t i = 0; i < g_units.size(); i++) ApplyYaw(g_units[i], cur);
+            Sleep(16);
+        }
+    }
+    return 0;
+}
+
+static void LoadSettings()
+{
+    GetModuleFileNameA(g_self, g_ini, MAX_PATH);
+    char* dot = strrchr(g_ini, '.');
+    if (dot) lstrcpyA(dot, ".ini");
+
+    WriteDefaults();
+
+    g_maxYaw = ReadIniFloat("maxyaw", 22.0f);
+    if (g_maxYaw < 0.0f) g_maxYaw = 0.0f;
+    if (g_maxYaw > 45.0f) g_maxYaw = 45.0f;
+    g_smooth = ReadIniFloat("smooth", 0.25f);
+    if (g_smooth < 0.05f) g_smooth = 0.05f;
+    if (g_smooth > 1.0f) g_smooth = 1.0f;
+    g_enabled = ReadIniBool("enabled", 1) ? 1 : 0;
+    g_hotkey = GetPrivateProfileIntA("beam", "hotkey", VK_F8, g_ini);
+    g_recalKey = GetPrivateProfileIntA("beam", "recalhotkey", VK_F9, g_ini);
+    g_dryrun = ReadIniBool("dryrun", 0) ? 1 : 0;
+}
+
+static void ReloadIfChanged()
+{
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExA(g_ini, GetFileExInfoStandard, &fad)) return;
+    if (fad.ftLastWriteTime.dwLowDateTime == g_iniStamp.dwLowDateTime &&
+        fad.ftLastWriteTime.dwHighDateTime == g_iniStamp.dwHighDateTime) return;
+    g_iniStamp = fad.ftLastWriteTime;
+
+    float maxyaw = ReadIniFloat("maxyaw", g_maxYaw);
+    if (maxyaw >= 0.0f && maxyaw <= 45.0f) g_maxYaw = maxyaw;
+    float sm = ReadIniFloat("smooth", g_smooth);
+    if (sm >= 0.05f && sm <= 1.0f) g_smooth = sm;
+    g_enabled = ReadIniBool("enabled", g_enabled) ? 1 : 0;
+    g_hotkey = GetPrivateProfileIntA("beam", "hotkey", g_hotkey, g_ini);
+    g_recalKey = GetPrivateProfileIntA("beam", "recalhotkey", g_recalKey, g_ini);
+    g_dryrun = ReadIniBool("dryrun", g_dryrun) ? 1 : 0;
+    g_groupsMask = ReadGroupsMask();
+    if (GetPrivateProfileIntA("beam", "recalnow", 0, g_ini) != 0)
+    {
+        WritePrivateProfileStringA("beam", "recalnow", "0", g_ini);
+        ClearUnits();
+        Log("recalibration requested from the settings panel");
+    }
+    Log("settings reloaded: maxyaw=%.1f smooth=%.2f enabled=%d", g_maxYaw, g_smooth, g_enabled);
+}
+
+BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID)
+{
+    if (reason == DLL_PROCESS_ATTACH)
+    {
+        g_self = mod;
+        DisableThreadLibraryCalls(mod);
+
+        // Pin the module permanently: the game must never unload code that our worker
+        // thread may still be executing (that caused an access-violation crash before).
+        HMODULE pin = NULL;
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                           (LPCSTR)&DllMain, &pin);
+
+        LoadSettings();
+        Log("---- plugin loaded (DllMain) ----");
+    }
+    else if (reason == DLL_PROCESS_DETACH)
+    {
+        InterlockedExchange(&g_run, 0);
+        if (g_thread) { WaitForSingleObject(g_thread, 1500); CloseHandle(g_thread); g_thread = NULL; }
+        ClearUnits();
+        if (g_shm) { UnmapViewOfFile(g_shm); g_shm = NULL; }
+        if (g_map) { CloseHandle(g_map); g_map = NULL; }
+        Log("---- plugin unloaded ----");
+    }
+    return TRUE;
+}
+
+// ---------------------------------------------------------------- SCS plugin entry points
+// The game only keeps DLLs that export these; without scs_telemetry_init it unloads us.
+
+extern "C" __declspec(dllexport) void scs_telemetry_init(unsigned int version, const void* params)
+{
+    Log("scs_telemetry_init(version=%u, params=%p)", version, params);
+    if (!g_thread)
+        g_thread = CreateThread(NULL, 0, Worker, NULL, 0, NULL);
+}
+
+extern "C" __declspec(dllexport) void scs_telemetry_shutdown(void)
+{
+    Log("scs_telemetry_shutdown");
+    InterlockedExchange(&g_run, 0);
+    if (g_thread) { WaitForSingleObject(g_thread, 1500); CloseHandle(g_thread); g_thread = NULL; }
+    ClearUnits();
+}

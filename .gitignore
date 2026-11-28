@@ -1,0 +1,17 @@
+# build intermediates
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.res
+# local/test artifacts
+*.log
+*.ini
+!docs/**/*.ini
+__pycache__/
+*.pyc
+# editor
+.vs/
+.vscode/
+*.user
