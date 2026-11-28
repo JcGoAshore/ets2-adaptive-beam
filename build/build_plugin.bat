@@ -28,7 +28,7 @@ echo [INFO] VS: %VSDIR%
 call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
 if errorlevel 1 ( echo [ERROR] vcvars64.bat failed. & popd & exit /b 1 )
 
-cl /nologo /LD /O2 /EHsc /MT /W3 "src\ETS2AdaptiveBeam.cpp" /link user32.lib gdi32.lib /OUT:"plugin\ETS2AdaptiveBeam.dll"
+cl /nologo /LD /O2 /EHsc /MT /W3 "src\ETS2AdaptiveBeam.cpp" /link user32.lib gdi32.lib shell32.lib /OUT:"plugin\ETS2AdaptiveBeam.dll"
 set RC=%ERRORLEVEL%
 popd
 if %RC%==0 ( echo [OK] plugin\ETS2AdaptiveBeam.dll ) else ( echo [FAIL] compile error )

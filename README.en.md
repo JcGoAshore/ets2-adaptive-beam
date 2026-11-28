@@ -1,4 +1,4 @@
-# ETS2 Adaptive Beam
+# ETS2 Adaptive Beam  `v1.1.0`
 
 **English** | [中文](README.md)
 
@@ -49,10 +49,13 @@ Copy `plugin/ETS2AdaptiveBeam.dll` into:
 
 | Hotkey | Action |
 |---|---|
+| **F7** | show / hide the in-game settings overlay (borderless, on top of the game; Esc also hides) |
 | **F8** | enable / disable following (configurable) |
 | **F9** | re-calibrate (after changing truck, save or switching to a bus) |
 
 > Calibration is required once per game launch: the memory addresses change every time the game starts.
+> Success/failure and on/off events pop up a toast at the bottom of the screen; failures say why
+> (no lights found / scene moving / not in the truck yet).
 
 ## Configuration
 
@@ -68,11 +71,24 @@ recalhotkey=120  ; F9
 dryrun=0         ; 1 = read-only: scan and log, never write memory
 groups=11111     ; low / high / front aux / roof / front-roof; 0 = that group does not follow
 recalnow=0       ; panel sets it to 1 to request a re-calibration, the plugin clears it
+steer_offset=956 ; offset of the steering float inside SCSTelemetry (written by "Steering calibration")
+panel=           ; path to the panel exe, launched automatically when the game starts
 ```
+
+> Different `scs-telemetry` builds may use a different shared-memory layout. If the beams never move,
+> press **Steering calibration** in the panel (hold full left 4 s, then full right 4 s) — it re-detects
+> the offset and updates `steer_offset`.
 
 ## Settings panel
 
-`panel/BeamPanel.exe`: deflection and smoothing sliders, hotkey recording (press the key to bind), read-only test mode, one-click re-calibration, live plugin log, install/uninstall.
+`panel/BeamPanel.exe`:
+
+- **F7 in-game overlay**: no alt-tabbing, the panel appears on top of the game
+- deflection / smoothing sliders, hotkey recording (press the key to bind)
+- **Steering calibration**: auto-detects the steering field offset (works with any scs-telemetry build)
+- **Test toast**: verifies that the notification overlay works
+- read-only test mode, one-click re-calibration, live log, install/uninstall
+- starts with the game, exits with the game, single instance
 
 ## How it works (all values verified on the live game)
 
@@ -117,7 +133,7 @@ src/      sources (C++ plugin, C# panel)
 build/    build scripts
 tools/    reverse-engineering helpers (memory diffing, signature scan, shared memory sampling)
 docs/     technical notes and screenshots
-legacy/   earlier standalone exe and a data-mod fallback
+legacy/   data-mod fallback (does not steer, offline only)
 ```
 
 ## License

@@ -25,6 +25,9 @@ namespace AdaptiveBeamPanel
         private NotifyIcon _tray;
         private CheckBox _notifyBox;
         private int _logSeen = -1;
+        private bool _sawGame;
+        private int _gameGoneTicks;
+        private DateTime _lastFailToast = DateTime.MinValue;
 
         private static readonly Keys[] Hotkeys =
         {
@@ -34,7 +37,7 @@ namespace AdaptiveBeamPanel
 
         public Panel()
         {
-            Text = "欧卡2 车灯随动 · 插件设置";
+            Text = "欧卡2 车灯随动 · 插件设置  v1.1.0";
             ClientSize = new Size(600, 560);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -46,7 +49,7 @@ namespace AdaptiveBeamPanel
 
             Controls.Add(new Label
             {
-                Text = "欧卡2 夜间车灯随动  ·  插件设置",
+                Text = "欧卡2 夜间车灯随动  ·  插件设置  v1.1.0",
                 Font = new Font("Microsoft YaHei UI", 13f, FontStyle.Bold),
                 ForeColor = Color.White,
                 Location = new Point(16, 12),
@@ -148,6 +151,25 @@ namespace AdaptiveBeamPanel
             };
             Controls.Add(_notifyBox);
 
+            var testToast = new Button
+            {
+                Text = "测试弹窗",
+                Location = new Point(420, 342),
+                Size = new Size(96, 26)
+            };
+            testToast.Click += (s, e) => Balloon("测试弹窗", "如果你能看到这个浮层，说明提醒功能正常（游戏里也会这样显示）");
+            Controls.Add(testToast);
+
+            var steerCal = new Button
+            {
+                Text = "转向校准",
+                Location = new Point(18, 342),
+                Size = new Size(120, 26),
+                BackColor = Color.FromArgb(50, 70, 100)
+            };
+            steerCal.Click += (s, e) => CalibrateSteering();
+            Controls.Add(steerCal);
+
             _tray = new NotifyIcon
             {
                 Icon = SystemIcons.Application,
@@ -168,12 +190,13 @@ namespace AdaptiveBeamPanel
             };
             Controls.Add(_logBox);
 
-            _tick = new System.Windows.Forms.Timer { Interval = 1000 };
-            _tick.Tick += (s, e) => Refresh_();
+            _tick = new System.Windows.Forms.Timer { Interval = 200 };
+            _tick.Tick += (s, e) => { PollOverlayHotkey(); if (++_tick2 % 5 == 0) Refresh_(); };
             _tick.Start();
 
             if (!File.Exists(_cfg)) { _pathBox.Text = DetectPluginDir(); }
             LoadSettings();
+            RegisterPanelPath();
             Refresh_();
         }
 
@@ -218,16 +241,167 @@ namespace AdaptiveBeamPanel
             return Path.Combine(d, "ETS2AdaptiveBeam.log");
         }
 
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        private static extern IntPtr OpenFileMappingW(uint access, bool inherit, string name);
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        private static extern bool CloseHandle(IntPtr h);
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr MapViewOfFile(IntPtr h, uint access, uint offHigh, uint offLow, UIntPtr bytes);
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        private static extern bool UnmapViewOfFile(IntPtr p);
+
+        private void CalibrateSteering()
+        {
+            _status.Text = "转向校准：请把方向盘向左打满保持几秒，再向右打满保持几秒…（共 12 秒）";
+            Balloon("转向校准开始", "现在：方向盘向左打满 4 秒 → 再向右打满 4 秒");
+            var t = new System.Threading.Thread(DoSteerCalibration) { IsBackground = true };
+            t.Start();
+        }
+
+        private void SaveSteerOffset(int offset)
+        {
+            try
+            {
+                var ini = IniPath();
+                if (ini == null || !File.Exists(ini)) return;
+                var lines = new List<string>(File.ReadAllLines(ini));
+                lines.RemoveAll(l => l.TrimStart().StartsWith("steer_offset=", StringComparison.OrdinalIgnoreCase));
+                lines.Add("steer_offset=" + offset);
+                File.WriteAllLines(ini, lines.ToArray());
+            }
+            catch { }
+        }
+
+        private void DoSteerCalibration()
+        {
+            IntPtr h = IntPtr.Zero, view = IntPtr.Zero;
+            string result = "转向校准失败";
+            int found = -1;
+            try
+            {
+                h = OpenFileMappingW(0x0004, false, "SCSTelemetry");
+                if (h == IntPtr.Zero) result = "打不开 SCSTelemetry（游戏没运行 / 没装 scs-telemetry）";
+                else
+                {
+                    view = MapViewOfFile(h, 0x0004, 0, 0, new UIntPtr(16384));
+                    if (view == IntPtr.Zero) result = "映射共享内存失败";
+                    else
+                    {
+                        const int n = 16384 / 4;
+                        var min = new float[n];
+                        var max = new float[n];
+                        for (int i = 0; i < n; i++) { min[i] = float.MaxValue; max[i] = float.MinValue; }
+                        var buf = new byte[16384];
+                        var sw = Stopwatch.StartNew();
+                        while (sw.ElapsedMilliseconds < 12000)
+                        {
+                            System.Runtime.InteropServices.Marshal.Copy(view, buf, 0, 16384);
+                            for (int i = 0; i < n; i++)
+                            {
+                                float v = BitConverter.ToSingle(buf, i * 4);
+                                if (float.IsNaN(v) || float.IsInfinity(v)) continue;
+                                if (v < min[i]) min[i] = v;
+                                if (v > max[i]) max[i] = v;
+                            }
+                            System.Threading.Thread.Sleep(120);
+                        }
+                        double best = 0;
+                        for (int i = 0; i < n; i++)
+                        {
+                            if (max[i] > 1.7f || min[i] < -1.7f) continue;      // steering is normalised to +-1
+                            if (max[i] < 0.75f || min[i] > -0.75f) continue;    // must reach both extremes
+                            double score = Math.Min(1.0f, Math.Abs(max[i])) * Math.Min(1.0f, Math.Abs(min[i]));
+                            if (score > best) { best = score; found = i * 4; }
+                        }
+                        result = found >= 0
+                            ? string.Format("转向字段已找到：0x{0:X}（{1:F2} ~ {2:F2}）", found, min[found / 4], max[found / 4])
+                            : "没找到转向字段：请确认游戏里能左右打满，且 scs-telemetry 插件在运行";
+                    }
+                }
+            }
+            catch (Exception ex) { result = "转向校准出错：" + ex.Message; }
+            finally
+            {
+                if (view != IntPtr.Zero) UnmapViewOfFile(view);
+                if (h != IntPtr.Zero) CloseHandle(h);
+            }
+
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    _status.Text = result;
+                    if (found >= 0)
+                    {
+                        SaveSteerOffset(found);
+                        Balloon("转向校准完成", "已保存偏移 0x" + found.ToString("X") + "，插件 1 秒内生效");
+                    }
+                    else Balloon("转向校准失败", result);
+                }));
+            }
+            catch { }
+        }
+
+        // The game may run elevated, in which case a non-elevated process cannot always
+        // enumerate it. Fall back to the telemetry mapping and the plugin log.
+        private string GameStatus(out bool running)
+        {
+            running = false;
+            try
+            {
+                if (Process.GetProcessesByName("eurotrucks2").Length > 0) { running = true; return "运行中"; }
+            }
+            catch { }
+
+            try
+            {
+                var h = OpenFileMappingW(0x0004, false, "SCSTelemetry");
+                if (h != IntPtr.Zero) { CloseHandle(h); running = true; return "运行中（遥测）"; }
+            }
+            catch { }
+
+            try
+            {
+                var lp = LogPath();
+                if (lp != null && File.Exists(lp) && (DateTime.Now - File.GetLastWriteTime(lp)).TotalSeconds < 60)
+                {
+                    running = true;
+                    return "运行中（日志）";
+                }
+            }
+            catch { }
+            return "未运行";
+        }
+
         private void Refresh_()
         {
             try
             {
                 string d = _pathBox.Text.Trim();
                 bool dll = File.Exists(Path.Combine(d, "ETS2AdaptiveBeam.dll"));
-                bool game = Process.GetProcessesByName("eurotrucks2").Length > 0;
+                bool running;
+                string gameText = GameStatus(out running);
+                if (running)
+                {
+                    _sawGame = true;
+                    _gameGoneTicks = 0;
+                }
+                else if (_sawGame)
+                {
+                    // the game we were attached to has gone away -> close the panel with it
+                    _gameGoneTicks++;
+                    if (_gameGoneTicks >= 8)
+                    {
+                        Close();
+                        return;
+                    }
+                }
                 _status.Text = string.Format("插件：{0}   游戏：{1}\r\n目录：{2}",
                     dll ? "已安装 ✓" : "未安装 ✗",
-                    game ? "运行中" : "未运行",
+                    gameText,
                     d);
                 var lp = LogPath();
                 if (lp != null && File.Exists(lp))
@@ -333,8 +507,8 @@ namespace AdaptiveBeamPanel
                 var vk = (int)Hotkeys[_hotkey.SelectedIndex];
                 var rk = (int)Hotkeys[_recalKey.SelectedIndex];
                 File.WriteAllText(ini, string.Format(
-                    "[beam]\r\nmaxyaw={0:F1}\r\nsmooth={1:F2}\r\nenabled={2}\r\nhotkey={3}\r\nrecalhotkey={4}\r\ndryrun={5}\r\n",
-                    (double)_maxYaw.Value, _smooth.Value / 100.0, _enabled.Checked ? 1 : 0, vk, rk, _dryRun.Checked ? 1 : 0));
+                    "[beam]\r\nmaxyaw={0:F1}\r\nsmooth={1:F2}\r\nenabled={2}\r\nhotkey={3}\r\nrecalhotkey={4}\r\ndryrun={5}\r\npanel={6}\r\n",
+                    (double)_maxYaw.Value, _smooth.Value / 100.0, _enabled.Checked ? 1 : 0, vk, rk, _dryRun.Checked ? 1 : 0, Application.ExecutablePath));
                 _status.Text = "已保存到：" + ini + "\r\n游戏里立刻生效（插件每秒检查一次配置）";
             }
             catch (Exception ex)
@@ -374,8 +548,12 @@ namespace AdaptiveBeamPanel
         private void NotifyIfInteresting(string line)
         {
             if (_notifyBox == null || !_notifyBox.Checked) return;
+
             if (line.IndexOf("calibrate: using", StringComparison.Ordinal) >= 0)
+            {
+                _lastFailToast = DateTime.MinValue;
                 Balloon("标定成功", "已锁定你的车灯，打方向时光束会跟着转");
+            }
             else if (line.IndexOf("toggle: enabled=1", StringComparison.Ordinal) >= 0)
                 Balloon("已开启", "车灯随动已开启");
             else if (line.IndexOf("toggle: enabled=0", StringComparison.Ordinal) >= 0)
@@ -384,7 +562,107 @@ namespace AdaptiveBeamPanel
                 Balloon("车辆变化", "正在重新标定，请停车等几秒");
             else if (line.IndexOf("recalibration requested", StringComparison.Ordinal) >= 0)
                 Balloon("重新标定", "请停车、开近光、别动方向盘");
+            else if (line.IndexOf("nothing stands out", StringComparison.Ordinal) >= 0)
+                FailToast("标定失败：没找到你的车灯",
+                    "请确认：①在驾驶状态 ②已开近光灯 ③停车不动。10 秒后自动重试。");
+            else if (line.IndexOf("scene is moving", StringComparison.Ordinal) >= 0)
+                FailToast("标定暂停：画面在动",
+                    "雨滴/车流让画面一直在变。请停稳、别动方向盘，它会自己重试。");
+            else if (line.IndexOf("too unstable", StringComparison.Ordinal) >= 0)
+                FailToast("标定失败：画面不稳", "请把车停稳再等一会儿。");
+            else if (line.IndexOf("calibrate: 0 groups", StringComparison.Ordinal) >= 0)
+                FailToast("还没进入驾驶状态", "上车后会自动开始标定。");
         }
+
+        private void FailToast(string title, string text)
+        {
+            if ((DateTime.Now - _lastFailToast).TotalSeconds < 45) return;   // no spam
+            _lastFailToast = DateTime.Now;
+            Balloon(title, text);
+        }
+
+        private void RegisterPanelPath()
+        {
+            try
+            {
+                var ini = IniPath();
+                if (ini == null || !File.Exists(ini)) return;
+                var lines = new List<string>(File.ReadAllLines(ini));
+                lines.RemoveAll(l => l.TrimStart().StartsWith("panel=", StringComparison.OrdinalIgnoreCase));
+                lines.Add("panel=" + Application.ExecutablePath);
+                File.WriteAllLines(ini, lines.ToArray());
+            }
+            catch { }
+        }
+
+        private int _tick2;
+        private bool _overlay;
+        private Label _overlayBar;
+
+        private void ToggleOverlay()
+        {
+            if (!_overlay)
+            {
+                _overlay = true;
+                FormBorderStyle = FormBorderStyle.None;
+                MaximizeBox = false;
+                MinimizeBox = false;
+                TopMost = true;
+                var scr = Screen.PrimaryScreen.Bounds;
+                Location = new Point(scr.Left + (scr.Width - Width) / 2, scr.Top + (scr.Height - Height) / 2 - 40);
+                BackColor = Color.FromArgb(24, 26, 31);
+                if (_overlayBar == null)
+                {
+                    _overlayBar = new Label
+                    {
+                        Text = "F7 隐藏  ·  Esc 隐藏",
+                        ForeColor = Color.FromArgb(150, 160, 175),
+                        Location = new Point(18, 8),
+                        AutoSize = true
+                    };
+                    Controls.Add(_overlayBar);
+                    _overlayBar.BringToFront();
+                }
+                _overlayBar.Visible = true;
+                Show();
+                BringToFront();
+                Activate();
+            }
+            else
+            {
+                _overlay = false;
+                if (_overlayBar != null) _overlayBar.Visible = false;
+                Hide();
+            }
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == Keys.F7)
+            {
+                ToggleOverlay();
+                return true;
+            }
+            if (keyData == Keys.Escape && _overlay)
+            {
+                ToggleOverlay();
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        private void PollOverlayHotkey()
+        {
+            // global hotkey: works while the game has focus
+            bool down = (NativeGetKeyState(0x76) & 0x8000) != 0;   // VK_F7
+            if (down && !_f7WasDown) ToggleOverlay();
+            _f7WasDown = down;
+        }
+
+        private bool _f7WasDown;
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern short NativeGetKeyState(int vk);
 
         private void Recalibrate()
         {
@@ -546,9 +824,15 @@ namespace AdaptiveBeamPanel
         [STAThread]
         public static void Main()
         {
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new Panel());
+            bool created;
+            using (var mutex = new System.Threading.Mutex(true, "ETS2AdaptiveBeamPanel_v1", out created))
+            {
+                if (!created) return;   // already running: the plugin started it
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new Panel());
+                GC.KeepAlive(mutex);
+            }
         }
     }
 }

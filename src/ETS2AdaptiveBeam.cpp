@@ -6,6 +6,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -46,6 +47,7 @@ static int    g_enabled = 1;
 static int    g_hotkey = VK_F8;
 static int    g_recalKey = VK_F9;
 static int    g_dryrun = 0;
+static int    g_steerOffset = kSteerOffset;   // detected by the panel's steering calibration
 static int    g_groupsMask = 0x1F;   // bit0 low, bit1 high, bit2 front aux, bit3 roof, bit4 front-roof
 static int    g_verbose = 1;
 static bool   g_wasEnabled = true;
@@ -60,6 +62,7 @@ static void LoadSettings();
 static void ReloadIfChanged();
 static bool ApplyYaw(const Unit& u, float yaw);
 static float ReadSteering();
+static void LaunchPanelIfConfigured();
 
 // ---------------------------------------------------------------- logging
 
@@ -381,7 +384,8 @@ static bool SceneStable(double& base)
     if (!CaptureGray(c)) return false;
     base = ScreenBrightness();
     double d1 = FrameDiff(a, b), d2 = FrameDiff(b, c);
-    return d1 < 3.0 && d2 < 3.0;
+    // rainfall on the windshield animates every frame, so this has to stay generous
+    return d1 < 12.0 && d2 < 12.0;
 }
 
 static void Calibrate()
@@ -435,19 +439,20 @@ static void Calibrate()
 
         std::vector<BYTE> f0, f1, f2;
         if (!CaptureGray(f0)) continue;
-        ApplyYawMasked(t, 55.0f, 0x1F);
-        Sleep(200);
+        ApplyYawMasked(t, 65.0f, 0x1F);
+        Sleep(220);
         bool gotMid = CaptureGray(f1);
         ApplyYawMasked(t, 0.0f, 0x1F);
-        Sleep(150);
+        Sleep(160);
         if (!gotMid || !CaptureGray(f2)) continue;
 
-        double drift = FrameDiff(f0, f2);          // what changed without our help
-        if (drift > 4.0) { unstable++; continue; } // scene moved, discard
-        double moved = FrameDiff(f0, f1) - drift;  // what our nudge changed
-        if (moved < 0) moved = 0;
+        double moved = FrameDiff(f0, f1);   // nudge + whatever else happened
+        double drift = FrameDiff(f0, f2);   // whatever happened on its own (rain, traffic)
+        double score = moved - drift;       // the part our nudge is responsible for
+        if (score < 0) score = 0;
+        if (drift > 30.0) { unstable++; continue; }   // scene really jumped, drop the sample
 
-        Cand c; c.idx = (int)tested.size(); c.delta = moved;
+        Cand c; c.idx = (int)tested.size(); c.delta = score;
         cands.push_back(c);
         tested.push_back(t);
     }
@@ -473,8 +478,8 @@ static void Calibrate()
     for (size_t i = 0; i < sorted.size() && taken < 2; i++)
     {
         double d = sorted[i].delta;
-        if (d < 1.2) break;
-        if (i > 0 && d < median * 3.0) break;      // must clearly exceed the noise floor
+        if (d < 1.0) break;
+        if (i > 0 && d < median * 2.5) break;      // must clearly exceed the noise floor
         g_units.push_back(tested[sorted[i].idx]);
         Log("calibrate: unit idx %d delta=%.2f (median %.2f)", sorted[i].idx, d, median);
         taken++;
@@ -506,7 +511,7 @@ static float ReadSteering()
     float v;
     __try
     {
-        v = *(const float*)(g_shm + kSteerOffset);
+        v = *(const float*)(g_shm + g_steerOffset);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -519,11 +524,25 @@ static float ReadSteering()
 
 // ---------------------------------------------------------------- worker
 
+// Starts the settings panel (which also shows the in-game toasts) if the user
+// registered one through the panel itself.
+static void LaunchPanelIfConfigured()
+{
+    char path[MAX_PATH] = { 0 };
+    GetPrivateProfileStringA("beam", "panel", "", path, MAX_PATH, g_ini);
+    if (!path[0]) return;
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return;
+    Log("launching panel: %s", path);
+    HINSTANCE r = ShellExecuteA(NULL, "open", path, NULL, NULL, SW_SHOWNORMAL);
+    if ((INT_PTR)r <= 32) Log("panel launch failed (%lld)", (long long)r);
+}
+
 static DWORD WINAPI Worker(LPVOID)
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     Log("plugin thread started (pid=%lu)", GetCurrentProcessId());
     Sleep(8000);   // let the game finish loading before touching anything
+    LaunchPanelIfConfigured();
     int fails = 0;
     while (InterlockedCompareExchange(&g_run, 1, 1))
     {
@@ -648,6 +667,8 @@ static void ReloadIfChanged()
     g_recalKey = GetPrivateProfileIntA("beam", "recalhotkey", g_recalKey, g_ini);
     g_dryrun = ReadIniBool("dryrun", g_dryrun) ? 1 : 0;
     g_groupsMask = ReadGroupsMask();
+    int so = GetPrivateProfileIntA("beam", "steer_offset", g_steerOffset, g_ini);
+    if (so >= 0 && so <= 16380 && (so % 4) == 0) g_steerOffset = so;
     if (GetPrivateProfileIntA("beam", "recalnow", 0, g_ini) != 0)
     {
         WritePrivateProfileStringA("beam", "recalnow", "0", g_ini);
