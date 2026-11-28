@@ -1,5 +1,7 @@
 # ETS2 Adaptive Beam · 欧卡2 夜间车灯随方向盘转动
 
+**中文** | [English](README.en.md)
+
 > Euro Truck Simulator 2 1.62 的夜间大灯随动插件：打方向时近光/远光/车顶射灯跟着转向扫，过弯能提前照亮两侧。
 > 以游戏插件 DLL 形式工作（放在 `bin/win_x64/plugins`），游戏启动时自动加载，**无需管理员权限、无黑窗口**。
 
