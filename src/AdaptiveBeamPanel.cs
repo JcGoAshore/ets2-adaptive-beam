@@ -33,6 +33,7 @@ namespace AdaptiveBeamPanel
         private Label _overlayHint;
         private bool _recordingOverlay;
         private volatile bool _showRequested;
+        private bool _trayOnly;
 
         // F1-F12 plus a few keys that ETS2 leaves alone
         private static readonly Keys[] OverlayKeys =
@@ -59,7 +60,7 @@ namespace AdaptiveBeamPanel
             Keys.F7, Keys.F8, Keys.F9, Keys.F10, Keys.F11, Keys.F12
         };
 
-        public Panel(bool startOverlay, System.Threading.EventWaitHandle showEvent)
+        public Panel(bool startOverlay, bool trayOnly, System.Threading.EventWaitHandle showEvent)
         {
             AdaptiveBeamPanel.Program.LogStart("ctor start overlay=" + startOverlay);
             Text = "欧卡2 车灯随动 · 插件设置  v1.1.0";
@@ -258,6 +259,12 @@ namespace AdaptiveBeamPanel
             Refresh_();
 
             AdaptiveBeamPanel.Program.LogStart("ctor end");
+            if (trayOnly)
+            {
+                _trayOnly = true;
+                ShowInTaskbar = false;
+                Program.LogStart("tray-only mode: staying hidden");
+            }
             if (startOverlay)
             {
                 AdaptiveBeamPanel.Program.LogStart("startOverlay -> ToggleOverlay");
@@ -281,6 +288,12 @@ namespace AdaptiveBeamPanel
                 th.IsBackground = true;
                 th.Start();
             }
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            if (_trayOnly) { Hide(); Program.LogStart("hidden after shown"); }
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -955,7 +968,10 @@ namespace AdaptiveBeamPanel
         }
 
         public static void Main(string[] args)        {
-            bool wantOverlay = args != null && Array.IndexOf(args, "--overlay") >= 0;
+            bool wantOverlay = args != null &&
+                (Array.IndexOf(args, "--overlay") >= 0 || Array.IndexOf(args, "--toggle") >= 0);
+            bool trayOnly = args != null && Array.IndexOf(args, "--tray") >= 0 &&
+                            !wantOverlay;
             LogStart("main start overlay=" + wantOverlay);
             AppDomain.CurrentDomain.UnhandledException += (s, e) => LogStart("UNHANDLED: " + e.ExceptionObject);
             Application.ThreadException += (s, e) => LogStart("UI EXCEPTION: " + e.Exception);
@@ -973,7 +989,7 @@ namespace AdaptiveBeamPanel
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new Panel(wantOverlay, showEvent));
+            Application.Run(new Panel(wantOverlay, trayOnly, showEvent));
             GC.KeepAlive(showEvent);
         }
     }

@@ -32,9 +32,12 @@ struct Group
     float rotR[3];
 };
 
+static const int kMaxRun = 8;
+
 struct Unit
 {
-    Group groups[kGroupsPerUnit];
+    Group groups[kMaxRun];
+    int   n;
 };
 
 static volatile LONG g_run = 1;
@@ -50,6 +53,9 @@ static int    g_dryrun = 0;
 static int    g_steerOffset = kSteerOffset;   // detected by the panel's steering calibration
 static int    g_panelKey = VK_F6;            // opens the settings overlay
 static bool   g_panelKeyDown = false;
+static DWORD  g_startTick = 0;
+static int    g_autoFails = 0;
+static bool   g_manualCal = false;
 static int    g_groupsMask = 0x1F;   // bit0 low, bit1 high, bit2 front aux, bit3 roof, bit4 front-roof
 static int    g_verbose = 1;
 static bool   g_wasEnabled = true;
@@ -64,7 +70,7 @@ static void LoadSettings();
 static void ReloadIfChanged();
 static bool ApplyYaw(const Unit& u, float yaw);
 static float ReadSteering();
-static void LaunchPanelIfConfigured();
+static void LaunchPanelIfConfigured(const char* args = "--overlay");
 
 // ---------------------------------------------------------------- logging
 
@@ -214,9 +220,9 @@ static bool FillGroup(Group& g)
 static bool ApplyYawMasked(const Unit& u, float yaw, int mask)
 {
     bool ok = true;
-    for (int i = 0; i < kGroupsPerUnit; i++)
+    for (int i = 0; i < u.n; i++)
     {
-        if ((mask & (1 << i)) == 0) continue;
+        if (i < kGroupsPerUnit && (mask & (1 << i)) == 0) continue;
         const Group& g = u.groups[i];
         if (!g.base) { ok = false; continue; }
         float l[3] = { g.rotL[0], g.rotL[1] + yaw, g.rotL[2] };
@@ -285,7 +291,8 @@ static void ScanGroups(std::vector<unsigned long long>& out)
 
 static bool UnitValid(const Unit& u)
 {
-    for (int i = 0; i < kGroupsPerUnit; i++)
+    if (u.n <= 0) return false;
+    for (int i = 0; i < u.n; i++)
     {
         if (!u.groups[i].base) return false;
         float v[3];
@@ -397,8 +404,28 @@ static void Calibrate()
 {
     std::vector<unsigned long long> groups;
     ScanGroups(groups);
-    int units = (int)(groups.size() / kGroupsPerUnit);
-    Log("calibrate: %d groups, %d units", (int)groups.size(), units);
+
+    // Build runs of groups that are physically contiguous (stride 0xB8).
+    // A stock head-light unit has 5 groups, but modded lights may have more,
+    // so we never assume a fixed count.
+    std::vector<Unit> runs;
+    for (size_t i = 0; i < groups.size(); )
+    {
+        Unit u;
+        ZeroMemory(&u, sizeof(u));
+        size_t j = i;
+        while (j < groups.size() && u.n < kMaxRun)
+        {
+            if (u.n > 0 && groups[j] - groups[j - 1] != (unsigned long long)kGroupStride) break;
+            u.groups[u.n].base = groups[j];
+            u.n++;
+            j++;
+        }
+        runs.push_back(u);
+        i = j;
+    }
+    int units = (int)runs.size();
+    Log("calibrate: %d groups, %d runs", (int)groups.size(), units);
     if (units <= 0) return;
 
     if (g_dryrun)
@@ -432,14 +459,10 @@ static void Calibrate()
 
     for (int u = 0; u < units; u++)
     {
-        Unit t;
-        ZeroMemory(&t, sizeof(t));
+        Unit t = runs[u];
         bool ok = true;
-        for (int i = 0; i < kGroupsPerUnit; i++)
-        {
-            t.groups[i].base = groups[u * kGroupsPerUnit + i];
+        for (int i = 0; i < t.n; i++)
             if (!FillGroup(t.groups[i])) { ok = false; break; }
-        }
         if (!ok) continue;
 
         std::vector<BYTE> f0, f1, f2;
@@ -542,7 +565,7 @@ static float ReadSteering()
 
 // Starts the settings panel (which also shows the in-game toasts) if the user
 // registered one through the panel itself.
-static void LaunchPanelIfConfigured()
+static void LaunchPanelIfConfigured(const char* args)
 {
     char exe[MAX_PATH] = { 0 };
     GetModuleFileNameA(g_self, exe, MAX_PATH);
@@ -561,16 +584,72 @@ static void LaunchPanelIfConfigured()
         if (!cands[i][0]) continue;
         if (GetFileAttributesA(cands[i]) == INVALID_FILE_ATTRIBUTES) continue;
         Log("launching panel: %s", cands[i]);
-        HINSTANCE r = ShellExecuteA(NULL, "open", cands[i], "--overlay", NULL, SW_SHOWNORMAL);
+        HINSTANCE r = ShellExecuteA(NULL, "open", cands[i], args, NULL, SW_SHOWNORMAL);
         if ((INT_PTR)r > 32) return;
         Log("panel launch failed (%lld)", (long long)r);
     }
     Log("panel not found (no panel= in ini, no BeamPanel.exe next to the plugin)");
 }
 
+// ---------------------------------------------------------------- diagnostics
+// Dumps the memory around the beam groups so we can look for a data-level link
+// from a beam group to its owning vehicle (the goal: identify the player truck
+// without looking at the screen at all).
+static bool ReadQwordRaw(unsigned long long addr, unsigned long long* out)
+{
+    __try { *out = *(const unsigned long long*)addr; return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static bool ReadFloatsRaw(unsigned long long addr, float* out, int n)
+{
+    __try { memcpy(out, (const void*)addr, (size_t)n * sizeof(float)); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static void DumpDiagnostics()
+{
+    std::vector<unsigned long long> groups;
+    ScanGroups(groups);
+    Log("DIAG: %d groups", (int)groups.size());
+
+    int shown = 0;
+    for (size_t i = 0; i < groups.size() && shown < 10; i++)
+    {
+        unsigned long long b = groups[i];
+        float t[3], rl[3], rr[3];
+        if (!ReadFloats(b + kRangeOff, t, 3)) continue;
+        if (!ReadFloats(b + kGroupOff, rl, 3)) continue;
+        if (!ReadFloats(b + kGroupOff + 12, rr, 3)) continue;
+
+        unsigned long long ptrs[6] = { 0 };
+        for (int k = 0; k < 6; k++)
+        {
+            if (!ReadQwordRaw(b + 0x60 + k * 8, &ptrs[k])) ptrs[k] = 0;
+        }
+        Log("DIAG group %d base=0x%llX range=%.1f angle=%.1f aspect=%.2f rotL=(%.1f,%.1f,%.1f)",
+            shown, b, t[0], t[1], t[2], rl[0], rl[1], rl[2]);
+        Log("DIAG   qwords@+0x60: %llX %llX %llX %llX %llX %llX",
+            ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[4], ptrs[5]);
+
+        for (int k = 0; k < 6; k++)
+        {
+            unsigned long long p = ptrs[k];
+            if (p < 0x10000ULL || p > 0x7FFFFFFFFFFFULL || (p & 7)) continue;
+            float f[8];
+            if (!ReadFloatsRaw(p, f, 8)) continue;
+            Log("DIAG   ->[%d] 0x%llX: %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f",
+                k, p, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+        }
+        shown++;
+    }
+    Log("DIAG: end");
+}
+
 static DWORD WINAPI Worker(LPVOID)
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    g_startTick = GetTickCount();
     Log("plugin thread started (pid=%lu)", GetCurrentProcessId());
     Sleep(8000);   // let the game finish loading before touching anything
     // the settings panel is opened on demand by the hotkey below, not automatically
@@ -580,17 +659,24 @@ static DWORD WINAPI Worker(LPVOID)
     CreateThread(NULL, 0, [](LPVOID) -> DWORD
     {
         bool prev = false;
+        bool prevDiag = false;
         while (InterlockedCompareExchange(&g_run, 1, 1))
         {
             bool down = (GetAsyncKeyState(g_panelKey) & 0x8000) != 0;
-            if (down && !prev) LaunchPanelIfConfigured();
+            if (down && !prev) LaunchPanelIfConfigured("--toggle");
             prev = down;
+
+            bool diag = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+            if (diag && !prevDiag) { Log("DIAG requested (F10)"); DumpDiagnostics(); }
+            prevDiag = diag;
+
             Sleep(50);
         }
         return 0;
     }, NULL, 0, NULL);
 
     Log("ready: enabled=%d maxyaw=%.1f smooth=%.2f", g_enabled, g_maxYaw, g_smooth);
+    LaunchPanelIfConfigured("--tray");   // background toast host, no window
     while (InterlockedCompareExchange(&g_run, 1, 1))
     {
         if (GetAsyncKeyState(g_hotkey) & 0x8000)
@@ -603,6 +689,7 @@ static DWORD WINAPI Worker(LPVOID)
         if (GetAsyncKeyState(g_recalKey) & 0x8000)
         {
             Log("manual recalibration requested (merging new units)");
+            g_manualCal = true; g_autoFails = 0;
             Sleep(300);
         }
         if (!g_enabled)
@@ -620,10 +707,20 @@ static DWORD WINAPI Worker(LPVOID)
 
         if (g_units.empty())
         {
+            // Never touch the screen while the game is still loading: that can freeze D3D.
+            if (!g_manualCal && (GetTickCount() - g_startTick < 90000 || g_autoFails >= 5))
+            {
+                static bool warned = false;
+                if (!warned && g_autoFails >= 5) { Log("auto calibration gave up - press F9 in game to calibrate"); warned = true; }
+                Sleep(2000);
+                continue;
+            }
+            Log(g_manualCal ? "calibrating (manual)" : "calibrating (auto)");
+            g_manualCal = false;
             Calibrate();
             if (g_units.empty())
             {
-                fails++;
+                fails++; g_autoFails++;
                 int wait = 8000 + fails * 4000;
                 if (wait > 60000) wait = 60000;
                 Sleep(wait);
