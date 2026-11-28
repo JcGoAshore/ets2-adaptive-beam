@@ -22,6 +22,9 @@ namespace AdaptiveBeamPanel
         private System.Windows.Forms.Timer _tick;
         private bool _recordingHot, _recordingRecal;
         private string _cfg;
+        private NotifyIcon _tray;
+        private CheckBox _notifyBox;
+        private int _logSeen = -1;
 
         private static readonly Keys[] Hotkeys =
         {
@@ -133,6 +136,25 @@ namespace AdaptiveBeamPanel
             Controls.Add(reload);
 
             Controls.Add(new Label { Text = "插件日志（实时）", Location = new Point(18, 348), AutoSize = true, ForeColor = Color.Gray });
+
+            _notifyBox = new CheckBox
+            {
+                Text = "弹窗提醒（标定成功 / 开 / 关）",
+                Location = new Point(150, 344),
+                Size = new Size(260, 24),
+                Checked = true,
+                FlatStyle = FlatStyle.Flat,
+                ForeColor = Color.FromArgb(150, 220, 170)
+            };
+            Controls.Add(_notifyBox);
+
+            _tray = new NotifyIcon
+            {
+                Icon = SystemIcons.Application,
+                Text = "欧卡2 车灯随动",
+                Visible = true
+            };
+            _tray.DoubleClick += (s, e) => { Show(); WindowState = FormWindowState.Normal; Activate(); };
             _logBox = new TextBox
             {
                 Multiline = true,
@@ -220,6 +242,10 @@ namespace AdaptiveBeamPanel
                         _logBox.SelectionStart = _logBox.TextLength;
                         _logBox.ScrollToCaret();
                     }
+
+                    if (_logSeen < 0 || _logSeen > lines.Length) _logSeen = Math.Max(0, lines.Length - 3);
+                    for (int i = _logSeen; i < lines.Length; i++) NotifyIfInteresting(lines[i]);
+                    _logSeen = lines.Length;
                 }
             }
             catch { }
@@ -313,8 +339,51 @@ namespace AdaptiveBeamPanel
             }
             catch (Exception ex)
             {
-                _status.Text = "保存失败：" + ex.Message;
+                var detail = string.Format(
+                    "[{0}] save failed\r\n  cfg={1}\r\n  dir=[{2}]\r\n  ini={3}\r\n  exists(dir)={4}\r\n  {5}\r\n",
+                    DateTime.Now.ToString("HH:mm:ss"), _cfg, _pathBox.Text, IniPath(),
+                    Directory.Exists(_pathBox.Text.Trim()), ex);
+                try
+                {
+                    File.AppendAllText(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "panel-error.log"), detail);
+                }
+                catch { }
+                _status.Text = "保存失败：" + ex.Message + "\r\n（详细信息已写入 panel-error.log）";
             }
+        }
+
+        private void Balloon(string title, string text)
+        {
+            try
+            {
+                var toast = new ToastForm(title, text);
+                toast.Show();
+            }
+            catch
+            {
+                try
+                {
+                    _tray.BalloonTipTitle = title;
+                    _tray.BalloonTipText = text;
+                    _tray.ShowBalloonTip(3000);
+                }
+                catch { }
+            }
+        }
+
+        private void NotifyIfInteresting(string line)
+        {
+            if (_notifyBox == null || !_notifyBox.Checked) return;
+            if (line.IndexOf("calibrate: using", StringComparison.Ordinal) >= 0)
+                Balloon("标定成功", "已锁定你的车灯，打方向时光束会跟着转");
+            else if (line.IndexOf("toggle: enabled=1", StringComparison.Ordinal) >= 0)
+                Balloon("已开启", "车灯随动已开启");
+            else if (line.IndexOf("toggle: enabled=0", StringComparison.Ordinal) >= 0)
+                Balloon("已关闭", "车灯随动已关闭");
+            else if (line.IndexOf("units invalidated", StringComparison.Ordinal) >= 0)
+                Balloon("车辆变化", "正在重新标定，请停车等几秒");
+            else if (line.IndexOf("recalibration requested", StringComparison.Ordinal) >= 0)
+                Balloon("重新标定", "请停车、开近光、别动方向盘");
         }
 
         private void Recalibrate()
@@ -338,16 +407,45 @@ namespace AdaptiveBeamPanel
             }
         }
 
+        private static string FindDll(string exeDir)
+        {
+            var cands = new List<string>
+            {
+                Path.Combine(exeDir, "ETS2AdaptiveBeam.dll"),
+                Path.Combine(exeDir, "plugin", "ETS2AdaptiveBeam.dll"),
+                Path.Combine(exeDir, "..", "plugin", "ETS2AdaptiveBeam.dll"),
+                Path.Combine(exeDir, "..", "..", "plugin", "ETS2AdaptiveBeam.dll")
+            };
+            foreach (var c in cands)
+            {
+                try { if (File.Exists(c)) return Path.GetFullPath(c); } catch { }
+            }
+            return null;
+        }
+
         private void InstallPlugin()
         {
             try
             {
                 var dir = _pathBox.Text.Trim();
-                var src = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "ETS2AdaptiveBeam.dll");
-                if (!File.Exists(src)) { _status.Text = "找不到 ETS2AdaptiveBeam.dll（应和本程序同目录）"; return; }
-                if (!Directory.Exists(dir)) { _status.Text = "插件目录不存在：" + dir; return; }
-                File.Copy(src, Path.Combine(dir, "ETS2AdaptiveBeam.dll"), true);
-                _status.Text = "插件已安装/更新。重启游戏后生效。";
+                if (!Directory.Exists(dir)) { _status.Text = "插件目录不存在：\r\n" + dir; return; }
+                var src = FindDll(Path.GetDirectoryName(Application.ExecutablePath));
+                if (src == null)
+                {
+                    _status.Text = "找不到 ETS2AdaptiveBeam.dll。\r\n请把面板和 DLL 放在一起（或保持在压缩包里的 plugin/panel 目录结构）。";
+                    return;
+                }
+                var target = Path.Combine(dir, "ETS2AdaptiveBeam.dll");
+                try
+                {
+                    File.Copy(src, target, true);
+                }
+                catch (IOException)
+                {
+                    _status.Text = "无法写入插件（游戏正在运行会占用 DLL）。\r\n请先完全退出游戏，再点一次。";
+                    return;
+                }
+                _status.Text = "插件已安装/更新：" + src + "\r\n重启游戏后生效。";
                 Refresh_();
             }
             catch (Exception ex)
@@ -366,6 +464,80 @@ namespace AdaptiveBeamPanel
                 Refresh_();
             }
             catch (Exception ex) { _status.Text = "卸载失败：" + ex.Message; }
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            try { if (_tray != null) { _tray.Visible = false; _tray.Dispose(); } } catch { }
+            base.OnFormClosing(e);
+        }
+    }
+
+    internal sealed class ToastForm : Form
+    {
+        private readonly System.Windows.Forms.Timer _timer;
+
+        public ToastForm(string title, string text)
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Color.FromArgb(16, 18, 22);
+            Opacity = 0.93;
+
+            var scr = Screen.PrimaryScreen.Bounds;
+            int w = 460, h = 104;
+            Location = new Point(scr.Left + (scr.Width - w) / 2, scr.Top + (int)(scr.Height * 0.76));
+            Size = new Size(w, h);
+
+            Controls.Add(new Panel
+            {
+                Location = new Point(0, 0),
+                Size = new Size(6, h),
+                BackColor = Color.FromArgb(80, 200, 130)
+            });
+            Controls.Add(new Label
+            {
+                Text = title,
+                Font = new Font("Microsoft YaHei UI", 12.5f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(130, 230, 170),
+                Location = new Point(18, 10),
+                AutoSize = true
+            });
+            Controls.Add(new Label
+            {
+                Text = text,
+                Font = new Font("Microsoft YaHei UI", 9.5f),
+                ForeColor = Color.FromArgb(215, 220, 228),
+                Location = new Point(18, 44),
+                Size = new Size(w - 34, h - 52)
+            });
+
+            _timer = new System.Windows.Forms.Timer { Interval = 2600 };
+            _timer.Tick += (s, e) => { _timer.Stop(); Close(); };
+            _timer.Start();
+            Shown += (s, e) => _timer.Start();
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.ExStyle |= 0x08000000;  // WS_EX_NOACTIVATE - never steal focus from the game
+                cp.ExStyle |= 0x00000008;  // WS_EX_TOPMOST
+                cp.ExStyle |= 0x00000080;  // WS_EX_TOOLWINDOW - no taskbar entry
+                return cp;
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _timer != null) _timer.Dispose();
+            base.Dispose(disposing);
         }
     }
 

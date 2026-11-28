@@ -160,14 +160,45 @@ static void WriteFloats(unsigned long long addr, const float* v, int count)
     }
 }
 
+// Plausibility checks for one beam group. Tolerates modded head-lights whose
+// range/angle/aspect differ from the stock 80-90 / 65 / 2 values.
+static bool TriplePlausible(float range, float angle, float aspect)
+{
+    if (!(range >= 25.0f && range <= 600.0f)) return false;
+    if (!(angle >= 20.0f && angle <= 170.0f)) return false;
+    float a = aspect < 0 ? -aspect : aspect;
+    if (!(a >= 0.2f && a <= 9.0f)) return false;
+    return true;
+}
+
+static bool RotPlausible(float x, float y, float z)
+{
+    if (!(x > -90.0f && x < 90.0f)) return false;
+    if (!(y > -90.0f && y < 90.0f)) return false;
+    if (!(z > -90.0f && z < 90.0f)) return false;
+    return true;
+}
+
+static bool GroupLooksLikeBeam(unsigned long long base)
+{
+    float t[3], rl[3], rr[3];
+    if (!ReadFloats(base + kRangeOff, t, 3)) return false;
+    if (!TriplePlausible(t[0], t[1], t[2])) return false;
+    if (!ReadFloats(base + kGroupOff, rl, 3)) return false;
+    if (!ReadFloats(base + kGroupOff + 12, rr, 3)) return false;
+    if (!RotPlausible(rl[0], rl[1], rl[2])) return false;
+    if (!RotPlausible(rr[0], rr[1], rr[2])) return false;
+    return true;
+}
+
 // Fills rotL/rotR of one group; returns false if the group does not look valid.
 static bool FillGroup(Group& g)
 {
     float rotL[3], rotR[3];
     if (!ReadFloats(g.base + kGroupOff, rotL, 3)) return false;
     if (!ReadFloats(g.base + kGroupOff + 12, rotR, 3)) return false;
-    if (fabsf(rotL[0]) > 60 || fabsf(rotL[1]) > 60 || fabsf(rotL[2]) > 60) return false;
-    if (fabsf(rotR[0]) > 60 || fabsf(rotR[1]) > 60 || fabsf(rotR[2]) > 60) return false;
+    if (!RotPlausible(rotL[0], rotL[1], rotL[2])) return false;
+    if (!RotPlausible(rotR[0], rotR[1], rotR[2])) return false;
     memcpy(g.rotL, rotL, sizeof(rotL));
     memcpy(g.rotR, rotR, sizeof(rotR));
     return true;
@@ -218,14 +249,17 @@ static void ScanGroups(std::vector<unsigned long long>& out)
                 const BYTE* p = (const BYTE*)base;
                 for (unsigned long long off = kRangeOff; off + 12 <= size; off += 4)
                 {
-                    // fast reject on the (65.0, 2.0) pair
-                    if (*(const DWORD*)(p + off + 4) != 0x42820000u) continue;
-                    if (*(const DWORD*)(p + off + 8) != 0x40000000u) continue;
+                    float angle = *(const float*)(p + off + 4);
+                    if (!(angle >= 20.0f && angle <= 170.0f)) continue;
+                    float aspect = *(const float*)(p + off + 8);
+                    float a = aspect < 0 ? -aspect : aspect;
+                    if (!(a >= 0.2f && a <= 9.0f)) continue;
                     float range = *(const float*)(p + off);
-                    if (range < 40.0f || range > 400.0f) continue;
+                    if (!(range >= 25.0f && range <= 600.0f)) continue;
                     unsigned long long gb = base + off - kRangeOff;
-                    Group g; g.base = gb;
-                    if (!FillGroup(g)) continue;
+                    if (!GroupLooksLikeBeam(gb)) continue;
+                    // require the following group as well, which kills most false positives
+                    if (!GroupLooksLikeBeam(gb + (unsigned long long)kGroupStride)) continue;
                     out.push_back(gb);
                     if ((int)out.size() >= kMaxGroups) break;
                 }
@@ -248,52 +282,84 @@ static bool UnitValid(const Unit& u)
         if (!u.groups[i].base) return false;
         float v[3];
         if (!ReadFloats(u.groups[i].base + kRangeOff, v, 3)) return false;
-        if (v[0] < 40.0f || v[0] > 400.0f) return false;
-        if (v[1] != kAngleTag || v[2] != kAspectTag) return false;
+        if (!TriplePlausible(v[0], v[1], v[2])) return false;
+        if (!GroupLooksLikeBeam(u.groups[i].base)) return false;
     }
     return true;
 }
 
 // ---------------------------------------------------------------- screen sample
 
-static double ScreenBrightness()
+static const int kCapW = 256;
+static const int kCapH = 144;
+
+// Captures the whole screen as a small grayscale image.
+static bool CaptureGray(std::vector<BYTE>& out)
 {
+    out.assign((size_t)kCapW * kCapH, 0);
     HDC dc = GetDC(NULL);
-    if (!dc) return 0;
-    int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
-    int cw = w * 50 / 100, ch = h * 30 / 100;
-    int x0 = w * 15 / 100, y0 = h * 45 / 100;
+    if (!dc) return false;
 
     HDC mem = CreateCompatibleDC(dc);
-    HBITMAP bmp = CreateCompatibleBitmap(dc, cw, ch);
+    HBITMAP bmp = CreateCompatibleBitmap(dc, kCapW, kCapH);
     HGDIOBJ old = SelectObject(mem, bmp);
-    BitBlt(mem, 0, 0, cw, ch, dc, x0, y0, SRCCOPY);
+
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    SetStretchBltMode(mem, HALFTONE);
+    SetBrushOrgEx(mem, 0, 0, NULL);
+    BOOL ok = StretchBlt(mem, 0, 0, kCapW, kCapH, dc, 0, 0, sw, sh, SRCCOPY);
 
     BITMAPINFO bi;
     ZeroMemory(&bi, sizeof(bi));
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = cw;
-    bi.bmiHeader.biHeight = -ch;
+    bi.bmiHeader.biWidth = kCapW;
+    bi.bmiHeader.biHeight = -kCapH;
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
 
-    static std::vector<BYTE> buf;
-    buf.resize((size_t)cw * ch * 4);
-    GetDIBits(mem, bmp, 0, ch, buf.data(), &bi, DIB_RGB_COLORS);
+    std::vector<BYTE> rgba((size_t)kCapW * kCapH * 4);
+    int lines = ok ? GetDIBits(mem, bmp, 0, kCapH, rgba.data(), &bi, DIB_RGB_COLORS) : 0;
 
     SelectObject(mem, old);
     DeleteObject(bmp);
     DeleteDC(mem);
     ReleaseDC(NULL, dc);
 
+    if (lines != kCapH) return false;
+    for (size_t i = 0, j = 0; i < rgba.size(); i += 4, ++j)
+        out[j] = (BYTE)((rgba[i] * 77 + rgba[i + 1] * 151 + rgba[i + 2] * 28) >> 8);
+    return true;
+}
+
+// Mean absolute difference of the road band between two frames (0..255).
+static double FrameDiff(const std::vector<BYTE>& a, const std::vector<BYTE>& b)
+{
+    if (a.size() != b.size() || a.empty()) return 0.0;
+    int y0 = kCapH * 30 / 100, y1 = kCapH * 80 / 100;
+    int x0 = kCapW * 8 / 100, x1 = kCapW * 92 / 100;
     double sum = 0; long n = 0;
-    for (size_t i = 0; i + 3 < buf.size(); i += 32)
+    for (int y = y0; y < y1; y++)
     {
-        sum += (buf[i] + buf[i + 1] + buf[i + 2]) / 3.0;
-        n++;
+        const BYTE* pa = &a[(size_t)y * kCapW];
+        const BYTE* pb = &b[(size_t)y * kCapW];
+        for (int x = x0; x < x1; x++)
+        {
+            int d = (int)pa[x] - (int)pb[x];
+            sum += d < 0 ? -d : d;
+            n++;
+        }
     }
-    return n ? sum / n : 0;
+    return n ? sum / n : 0.0;
+}
+
+static double ScreenBrightness()
+{
+    std::vector<BYTE> img;
+    if (!CaptureGray(img)) return 0;
+    double sum = 0;
+    for (size_t i = 0; i < img.size(); i++) sum += img[i];
+    return sum / img.size();
 }
 
 // ---------------------------------------------------------------- calibration
@@ -307,16 +373,15 @@ static void ClearUnits()
 
 static bool SceneStable(double& base)
 {
-    double s[3];
-    for (int i = 0; i < 3; i++)
-    {
-        s[i] = ScreenBrightness();
-        Sleep(120);
-    }
-    double mx = s[0], mn = s[0];
-    for (int i = 1; i < 3; i++) { if (s[i] > mx) mx = s[i]; if (s[i] < mn) mn = s[i]; }
-    base = (s[0] + s[1] + s[2]) / 3.0;
-    return (mx - mn) < 0.7;
+    std::vector<BYTE> a, b, c;
+    if (!CaptureGray(a)) return false;
+    Sleep(120);
+    if (!CaptureGray(b)) return false;
+    Sleep(120);
+    if (!CaptureGray(c)) return false;
+    base = ScreenBrightness();
+    double d1 = FrameDiff(a, b), d2 = FrameDiff(b, c);
+    return d1 < 3.0 && d2 < 3.0;
 }
 
 static void Calibrate()
@@ -368,20 +433,21 @@ static void Calibrate()
         }
         if (!ok) continue;
 
-        double b0 = ScreenBrightness();
-        ApplyYawMasked(t, 40.0f, 0x1F);
-        Sleep(140);
-        double b1 = ScreenBrightness();
+        std::vector<BYTE> f0, f1, f2;
+        if (!CaptureGray(f0)) continue;
+        ApplyYawMasked(t, 55.0f, 0x1F);
+        Sleep(200);
+        bool gotMid = CaptureGray(f1);
         ApplyYawMasked(t, 0.0f, 0x1F);
-        Sleep(90);
-        double b2 = ScreenBrightness();
+        Sleep(150);
+        if (!gotMid || !CaptureGray(f2)) continue;
 
-        double drift = fabs(b0 - b2);
-        if (drift > 1.2) { unstable++; continue; }   // scene changed under us, discard sample
-        double local = (b0 + b2) * 0.5;
-        double delta = fabs(b1 - local);
+        double drift = FrameDiff(f0, f2);          // what changed without our help
+        if (drift > 4.0) { unstable++; continue; } // scene moved, discard
+        double moved = FrameDiff(f0, f1) - drift;  // what our nudge changed
+        if (moved < 0) moved = 0;
 
-        Cand c; c.idx = (int)tested.size(); c.delta = delta;
+        Cand c; c.idx = (int)tested.size(); c.delta = moved;
         cands.push_back(c);
         tested.push_back(t);
     }
@@ -407,7 +473,7 @@ static void Calibrate()
     for (size_t i = 0; i < sorted.size() && taken < 2; i++)
     {
         double d = sorted[i].delta;
-        if (d < 0.8) break;
+        if (d < 1.2) break;
         if (i > 0 && d < median * 3.0) break;      // must clearly exceed the noise floor
         g_units.push_back(tested[sorted[i].idx]);
         Log("calibrate: unit idx %d delta=%.2f (median %.2f)", sorted[i].idx, d, median);
@@ -520,15 +586,26 @@ static DWORD WINAPI Worker(LPVOID)
         DWORD lastReload = GetTickCount();
         while (InterlockedCompareExchange(&g_run, 1, 1) && g_enabled)
         {
+            // leave the follow loop so the outer loop can toggle / recalibrate
+            if (GetAsyncKeyState(g_hotkey) & 0x8000) break;
+            if (GetAsyncKeyState(g_recalKey) & 0x8000) break;
+
             if (GetTickCount() - lastReload > 1000)
             {
                 lastReload = GetTickCount();
                 ReloadIfChanged();
+                if (!g_enabled) break;
+                if (g_units.empty()) break;   // recalibration requested from the ini
             }
             float steer = ReadSteering();
             cur += (steer * g_maxYaw - cur) * g_smooth;
             for (size_t i = 0; i < g_units.size(); i++) ApplyYaw(g_units[i], cur);
             Sleep(16);
+        }
+        if (!g_enabled || g_units.empty())
+        {
+            // avoid burning CPU while waiting for the outer loop to act
+            Sleep(120);
         }
     }
     return 0;
