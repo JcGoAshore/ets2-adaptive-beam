@@ -645,7 +645,18 @@ namespace AdaptiveBeamPanel
         {
             if (_notifyBox == null || !_notifyBox.Checked) return;
 
-            if (line.IndexOf("calibrate: using", StringComparison.Ordinal) >= 0)
+            if (line.IndexOf("NOTIFY:", StringComparison.Ordinal) >= 0)
+            {
+                int i = line.IndexOf("NOTIFY:", StringComparison.Ordinal) + 7;
+                string msg = line.Substring(i).Trim();
+                if (msg.Length > 0) Balloon("提示", msg);
+                return;
+            }
+            if (line.IndexOf("ready: enabled=1", StringComparison.Ordinal) >= 0)
+                Balloon("随动已启用", "插件已就绪：开灯后打方向即可（F8 可临时关闭）");
+            else if (line.IndexOf("ready: enabled=0", StringComparison.Ordinal) >= 0)
+                Balloon("随动处于关闭状态", "请在面板勾选「启用随动」或按 F8 打开");
+            else if (line.IndexOf("calibrate: using", StringComparison.Ordinal) >= 0)
             {
                 _lastFailToast = DateTime.MinValue;
                 Balloon("标定成功", "已锁定你的车灯，打方向时光束会跟着转");

@@ -57,6 +57,54 @@ Copy `plugin/ETS2AdaptiveBeam.dll` into:
 > Success/failure and on/off events pop up a toast at the bottom of the screen; failures say why
 > (no lights found / scene moving / not in the truck yet).
 
+## Calibration — read this first (it matters)
+
+The plugin is **enabled by default**: it works as soon as the game starts, no manual switch needed.
+With the lights off it simply stays idle and follows immediately once you turn them on.
+
+Calibration finds the beam units **that belong to your truck**. A truck can have several units:
+the main head-light unit (low / high / front aux / roof / front-roof) plus one unit per aftermarket
+light set. The plugin nudges one unit at a time and watches the screen, so **only the lights that are
+switched on at that moment can be recognised**.
+
+### 1. First calibration: turn every light on
+
+```
+get in the truck -> start the engine -> low beam + high beam + roof spots on
+-> stop, keep the wheel still -> wait 15-20 s
+```
+
+A "calibration succeeded" toast appears. Every light set is now known.
+
+### 2. What if one light type does not follow?
+
+Turn that light on (the others may be off), then click **Recalibrate** in the panel, or press **F9** in game.
+
+> Recalibration **merges**: newly found units are **added** to the list, previously recognised units are
+> **kept**. You can press F9 repeatedly, one light type at a time, until everything follows.
+
+### 3. When do you need to recalibrate
+
+- changed truck, changed save, switched to a bus
+- installed a new aftermarket light
+- after a game update
+- whenever a specific light stops following
+
+### 4. Notes
+
+- Calibrate while **stopped and the scene is still**; while driving, rain or traffic keep changing the
+  picture and the plugin deliberately gives up and retries later (log: `scene is moving`)
+- **Every game launch needs one calibration** (the memory addresses change each time)
+- Failures pop up a toast that tells you why: no lights / scene moving / not in the truck yet
+
+## Hotkeys
+
+| Hotkey | Action |
+|---|---|
+| **F6** | show / hide the in-game settings overlay (default, configurable) |
+| **F8** | enable / disable following (configurable) |
+| **F9** | recalibrate (merge mode — use it after changing truck or adding lights) |
+
 ## Configuration
 
 `ETS2AdaptiveBeam.ini` next to the DLL. **Saved changes apply within about a second, no restart needed:**

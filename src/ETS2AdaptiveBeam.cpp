@@ -476,17 +476,28 @@ static void Calibrate()
     std::sort(ds.begin(), ds.end());
     double median = ds[ds.size() / 2];
 
-    g_units.clear();
     std::vector<Cand> sorted = cands;
     std::sort(sorted.begin(), sorted.end(), [](const Cand& a, const Cand& b) { return a.delta > b.delta; });
     int taken = 0;
-    for (size_t i = 0; i < sorted.size() && taken < 2; i++)
+    for (size_t i = 0; i < sorted.size() && taken < 8; i++)
     {
         double d = sorted[i].delta;
-        if (d < 1.0) break;
-        if (i > 0 && d < median * 2.5) break;      // must clearly exceed the noise floor
-        g_units.push_back(tested[sorted[i].idx]);
-        Log("calibrate: unit idx %d delta=%.2f (median %.2f)", sorted[i].idx, d, median);
+        if (d < 0.8) break;
+        if (i > 0 && d < median * 2.0) break;      // must clearly exceed the noise floor
+        const Unit& u = tested[sorted[i].idx];
+        bool already = false;
+        for (size_t k = 0; k < g_units.size(); k++)
+            if (g_units[k].groups[0].base == u.groups[0].base) { already = true; break; }
+        if (already) continue;
+        g_units.push_back(u);
+        float rr[kGroupsPerUnit] = { 0 };
+        for (int g = 0; g < kGroupsPerUnit; g++)
+        {
+            float t3[3];
+            if (ReadFloats(u.groups[g].base + kRangeOff, t3, 3)) rr[g] = t3[0];
+        }
+        Log("calibrate: unit idx %d delta=%.2f (median %.2f) ranges=%.0f/%.0f/%.0f/%.0f/%.0f",
+            sorted[i].idx, d, median, rr[0], rr[1], rr[2], rr[3], rr[4]);
         taken++;
     }
 
@@ -564,16 +575,24 @@ static DWORD WINAPI Worker(LPVOID)
     Sleep(8000);   // let the game finish loading before touching anything
     // the settings panel is opened on demand by the hotkey below, not automatically
     int fails = 0;
+
+    // dedicated hotkey thread: the panel must open even while calibration is running
+    CreateThread(NULL, 0, [](LPVOID) -> DWORD
+    {
+        bool prev = false;
+        while (InterlockedCompareExchange(&g_run, 1, 1))
+        {
+            bool down = (GetAsyncKeyState(g_panelKey) & 0x8000) != 0;
+            if (down && !prev) LaunchPanelIfConfigured();
+            prev = down;
+            Sleep(50);
+        }
+        return 0;
+    }, NULL, 0, NULL);
+
+    Log("ready: enabled=%d maxyaw=%.1f smooth=%.2f", g_enabled, g_maxYaw, g_smooth);
     while (InterlockedCompareExchange(&g_run, 1, 1))
     {
-        bool panelDown = (GetAsyncKeyState(g_panelKey) & 0x8000) != 0;
-        if (panelDown && !g_panelKeyDown)
-        {
-            Log("panel hotkey pressed");
-            LaunchPanelIfConfigured();
-        }
-        g_panelKeyDown = panelDown;
-
         if (GetAsyncKeyState(g_hotkey) & 0x8000)
         {
             g_enabled = !g_enabled;
@@ -583,8 +602,7 @@ static DWORD WINAPI Worker(LPVOID)
         }
         if (GetAsyncKeyState(g_recalKey) & 0x8000)
         {
-            Log("manual recalibration requested");
-            ClearUnits();
+            Log("manual recalibration requested (merging new units)");
             Sleep(300);
         }
         if (!g_enabled)
@@ -702,8 +720,7 @@ static void ReloadIfChanged()
     if (GetPrivateProfileIntA("beam", "recalnow", 0, g_ini) != 0)
     {
         WritePrivateProfileStringA("beam", "recalnow", "0", g_ini);
-        ClearUnits();
-        Log("recalibration requested from the settings panel");
+        Log("recalibration requested from the settings panel (merging new units)");
     }
     Log("settings reloaded: maxyaw=%.1f smooth=%.2f enabled=%d", g_maxYaw, g_smooth, g_enabled);
 }
