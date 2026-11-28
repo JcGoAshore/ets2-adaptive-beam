@@ -197,12 +197,47 @@ docs/     technical notes and screenshots
 legacy/   data-mod fallback (does not steer, offline only)
 ```
 
+## Known limitations (this version is usable but not polished)
+
+1. **Recognising which beam set belongs to your truck still uses the visual method** (nudge a set, watch the screen).
+   Consequences:
+   - **one calibration per game launch** (addresses change every time)
+   - after changing your light setup you may need to press F9 again
+   - rain, traffic or a moving picture make calibration give up and retry later
+2. **Only applies to the truck you are currently driving** — changing truck/save/bus requires recalibration.
+3. **Built for ETS2 1.62.3.x (64-bit)**. A game update can change the memory layout; press F9 first,
+   and if it still fails the plugin needs an update.
+4. **The steering offset defaults to `0x3BC`** (layout of this machine's `scs-telemetry`).
+   If your version differs, run **Steering calibration** in the panel once.
+5. **The panel is a topmost window, not real in-game UI**: it shows fine in borderless windowed mode;
+   in **exclusive fullscreen** the overlay may be hidden (use borderless windowed).
+6. **The lights flicker a few times during calibration** — that is the probe, not a fault.
+7. **Only five beam groups are handled** (low / high / front aux / roof / front-roof).
+   Interior lights, beacons and blinkers are out of scope.
+8. **Buses are untested** — same mechanism, but not verified.
+9. **Multiplayer carries risk** — this edits client memory; servers that validate memory may flag it.
+
+## Reporting problems
+
+Issues are welcome. Please attach:
+
+1. `plugins\ETS2AdaptiveBeam.log` (plugin log — the most useful)
+2. `plugins\panel-start.log` (if the panel does not appear)
+3. truck type / light setup (stock or modded, which groups are on)
+4. multiplayer or single player
+5. what happened: not following / crash / no panel / calibration keeps failing …
+
 ## Roadmap
 
-- **Data-driven identification (next iteration)**: recognising *which* beam set belongs to the player's vehicle
-  currently uses the visual method (nudge a set, watch the screen). The next version aims to read the relation from
-  memory instead (beam group -> vehicle object / world-position match), so calibration becomes instant and permanent.
-  The plugin already ships an **F10 diagnostic dump** for that work.
+| Priority | Item | Notes |
+|---|---|---|
+| **High** | **Data-driven identification (next version)** | Stop using the visual probe. Read the link from memory (beam group → vehicle object, or match the player's world position) so calibration becomes instant and permanent. An **F10 diagnostic dump** is already built in for this work. |
+| High | Cache calibration | Store the recognised signature (range sequence, relative offsets) in the ini and reuse it on the next launch |
+| Medium | Follow light switching automatically | Detect a big brightness change (lights toggled) and run an incremental merge calibration — no F9 needed |
+| Medium | Calibration robustness | Multi-frame median, resolution-aware ROI, better resistance to rain/traffic |
+| Medium | Multi-version support | Auto-detect offsets for 1.61 / 1.63 etc. |
+| Low | Real in-game UI | Hook D3D11 `Present` and draw the UI ourselves (ImGui style) |
+| Low | Bus verification + more languages | |
 
 ## License
 
