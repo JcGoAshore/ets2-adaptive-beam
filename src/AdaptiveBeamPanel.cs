@@ -28,6 +28,30 @@ namespace AdaptiveBeamPanel
         private bool _sawGame;
         private int _gameGoneTicks;
         private DateTime _lastFailToast = DateTime.MinValue;
+        private ComboBox _overlayKey;
+        private Button _recOverlay;
+        private Label _overlayHint;
+        private bool _recordingOverlay;
+        private volatile bool _showRequested;
+
+        // F1-F12 plus a few keys that ETS2 leaves alone
+        private static readonly Keys[] OverlayKeys =
+        {
+            Keys.F1, Keys.F2, Keys.F3, Keys.F4, Keys.F5, Keys.F6,
+            Keys.F7, Keys.F8, Keys.F9, Keys.F10, Keys.F11, Keys.F12,
+            Keys.Insert, Keys.Pause, Keys.Scroll
+        };
+
+        private void UpdateOverlayHint()
+        {
+            try
+            {
+                string name = _overlayKey.Text;
+                if (_overlayHint != null) _overlayHint.Text = "游戏里按 " + name + " 呼出/隐藏（Esc 也能关）";
+                if (_overlayBar != null) _overlayBar.Text = name + " 隐藏  ·  Esc 隐藏";
+            }
+            catch { }
+        }
 
         private static readonly Keys[] Hotkeys =
         {
@@ -35,10 +59,11 @@ namespace AdaptiveBeamPanel
             Keys.F7, Keys.F8, Keys.F9, Keys.F10, Keys.F11, Keys.F12
         };
 
-        public Panel()
+        public Panel(bool startOverlay, System.Threading.EventWaitHandle showEvent)
         {
+            AdaptiveBeamPanel.Program.LogStart("ctor start overlay=" + startOverlay);
             Text = "欧卡2 车灯随动 · 插件设置  v1.1.0";
-            ClientSize = new Size(600, 560);
+            ClientSize = new Size(600, 620);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             BackColor = Color.FromArgb(32, 34, 40);
@@ -138,7 +163,7 @@ namespace AdaptiveBeamPanel
             reload.Click += (s, e) => Recalibrate();
             Controls.Add(reload);
 
-            Controls.Add(new Label { Text = "插件日志（实时）", Location = new Point(18, 348), AutoSize = true, ForeColor = Color.Gray });
+            Controls.Add(new Label { Text = "插件日志（实时）", Location = new Point(18, 404), AutoSize = true, ForeColor = Color.Gray });
 
             _notifyBox = new CheckBox
             {
@@ -170,6 +195,31 @@ namespace AdaptiveBeamPanel
             steerCal.Click += (s, e) => CalibrateSteering();
             Controls.Add(steerCal);
 
+            Controls.Add(new Label { Text = "浮层热键", Location = new Point(18, 378), AutoSize = true });
+            _overlayKey = new ComboBox
+            {
+                Location = new Point(100, 374),
+                Width = 96,
+                DropDownStyle = ComboBoxStyle.DropDownList
+            };
+            _overlayKey.Items.AddRange(Array.ConvertAll(OverlayKeys, k => (object)k.ToString()));
+            _overlayKey.SelectedIndex = 5;   // F6 by default
+            _overlayKey.SelectedIndexChanged += (s, e) => { SaveSettings(); UpdateOverlayHint(); };
+            Controls.Add(_overlayKey);
+
+            _recOverlay = new Button { Text = "按下按键…", Location = new Point(204, 373), Size = new Size(96, 26) };
+            _recOverlay.Click += (s, e) => { _recordingOverlay = true; _recOverlay.Text = "请按键…"; };
+            Controls.Add(_recOverlay);
+
+            _overlayHint = new Label
+            {
+                Text = "游戏里按它呼出/隐藏设置层（Esc 也能关）",
+                Location = new Point(310, 378),
+                Size = new Size(280, 20),
+                ForeColor = Color.FromArgb(150, 160, 175)
+            };
+            Controls.Add(_overlayHint);
+
             _tray = new NotifyIcon
             {
                 Icon = SystemIcons.Application,
@@ -177,13 +227,17 @@ namespace AdaptiveBeamPanel
                 Visible = true
             };
             _tray.DoubleClick += (s, e) => { Show(); WindowState = FormWindowState.Normal; Activate(); };
+            var trayMenu = new ContextMenuStrip();
+            trayMenu.Items.Add("显示设置面板", null, (s, e) => { Show(); WindowState = FormWindowState.Normal; Activate(); });
+            trayMenu.Items.Add("退出", null, (s, e) => Close());
+            _tray.ContextMenuStrip = trayMenu;
             _logBox = new TextBox
             {
                 Multiline = true,
                 ReadOnly = true,
                 ScrollBars = ScrollBars.Vertical,
-                Location = new Point(18, 370),
-                Size = new Size(566, 176),
+                Location = new Point(18, 426),
+                Size = new Size(566, 170),
                 BackColor = Color.FromArgb(20, 22, 26),
                 ForeColor = Color.FromArgb(170, 195, 215),
                 Font = new Font("Consolas", 8.5f)
@@ -191,13 +245,42 @@ namespace AdaptiveBeamPanel
             Controls.Add(_logBox);
 
             _tick = new System.Windows.Forms.Timer { Interval = 200 };
-            _tick.Tick += (s, e) => { PollOverlayHotkey(); if (++_tick2 % 5 == 0) Refresh_(); };
+            _tick.Tick += (s, e) =>
+            {
+                if (_showRequested) { _showRequested = false; ToggleOverlay(); }
+                if (++_tick2 % 5 == 0) Refresh_();
+            };
             _tick.Start();
 
             if (!File.Exists(_cfg)) { _pathBox.Text = DetectPluginDir(); }
             LoadSettings();
             RegisterPanelPath();
             Refresh_();
+
+            AdaptiveBeamPanel.Program.LogStart("ctor end");
+            if (startOverlay)
+            {
+                AdaptiveBeamPanel.Program.LogStart("startOverlay -> ToggleOverlay");
+                _overlay = false;
+                ToggleOverlay();
+            }
+            if (showEvent != null)
+            {
+                var th = new System.Threading.Thread(() =>
+                {
+                    while (true)
+                    {
+                        try
+                        {
+                            showEvent.WaitOne();
+                            _showRequested = true;   // the UI timer picks this up
+                        }
+                        catch { break; }
+                    }
+                });
+                th.IsBackground = true;
+                th.Start();
+            }
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -209,6 +292,16 @@ namespace AdaptiveBeamPanel
                 SetHotkeyCombo(_hotkey, e.KeyCode);
                 _recordingHot = false;
                 _recHot.Text = "按下按键…";
+                e.Handled = true;
+            }
+            else if (_recordingOverlay)
+            {
+                if (e.KeyCode == Keys.Escape) { _recordingOverlay = false; _recOverlay.Text = "按下按键…"; return; }
+                SetHotkeyCombo(_overlayKey, e.KeyCode);
+                _recordingOverlay = false;
+                _recOverlay.Text = "按下按键…";
+                UpdateOverlayHint();
+                SaveSettings();
                 e.Handled = true;
             }
             else if (_recordingRecal)
@@ -486,6 +579,7 @@ namespace AdaptiveBeamPanel
                         case "dryrun": _dryRun.Checked = v == "1"; break;
                         case "hotkey": _hotkey.SelectedIndex = Clamp(int.Parse(v), 0, Hotkeys.Length - 1); break;
                         case "recal": _recalKey.SelectedIndex = Clamp(int.Parse(v), 0, Hotkeys.Length - 1); break;
+                        case "overlaykey": _overlayKey.SelectedIndex = Clamp(int.Parse(v), 0, OverlayKeys.Length - 1); break;
                     }
                 }
             }
@@ -498,17 +592,19 @@ namespace AdaptiveBeamPanel
         {
             try
             {
-                File.WriteAllText(_cfg, string.Format("dir={0}\r\nmaxyaw={1}\r\nsmooth={2}\r\nenabled={3}\r\nhotkey={4}\r\nrecal={5}\r\ndryrun={6}\r\n",
+                File.WriteAllText(_cfg, string.Format("dir={0}\r\nmaxyaw={1}\r\nsmooth={2}\r\nenabled={3}\r\nhotkey={4}\r\nrecal={5}\r\ndryrun={6}\r\noverlaykey={7}\r\n",
                     _pathBox.Text, _maxYaw.Value, _smooth.Value, _enabled.Checked ? "1" : "0",
-                    _hotkey.SelectedIndex, _recalKey.SelectedIndex, _dryRun.Checked ? "1" : "0"));
+                    _hotkey.SelectedIndex, _recalKey.SelectedIndex, _dryRun.Checked ? "1" : "0", _overlayKey.SelectedIndex));
 
                 var ini = IniPath();
                 if (ini == null) return;
                 var vk = (int)Hotkeys[_hotkey.SelectedIndex];
                 var rk = (int)Hotkeys[_recalKey.SelectedIndex];
                 File.WriteAllText(ini, string.Format(
-                    "[beam]\r\nmaxyaw={0:F1}\r\nsmooth={1:F2}\r\nenabled={2}\r\nhotkey={3}\r\nrecalhotkey={4}\r\ndryrun={5}\r\npanel={6}\r\n",
-                    (double)_maxYaw.Value, _smooth.Value / 100.0, _enabled.Checked ? 1 : 0, vk, rk, _dryRun.Checked ? 1 : 0, Application.ExecutablePath));
+                    "[beam]\r\nmaxyaw={0:F1}\r\nsmooth={1:F2}\r\nenabled={2}\r\nhotkey={3}\r\nrecalhotkey={4}\r\ndryrun={5}\r\npanel={6}\r\npanelkey={7}\r\n",
+                    (double)_maxYaw.Value, _smooth.Value / 100.0, _enabled.Checked ? 1 : 0, vk, rk, _dryRun.Checked ? 1 : 0,
+                    Application.ExecutablePath,
+                    (int)OverlayKeys[Math.Max(0, Math.Min(OverlayKeys.Length - 1, _overlayKey.SelectedIndex))]));
                 _status.Text = "已保存到：" + ini + "\r\n游戏里立刻生效（插件每秒检查一次配置）";
             }
             catch (Exception ex)
@@ -601,9 +697,11 @@ namespace AdaptiveBeamPanel
 
         private void ToggleOverlay()
         {
+            AdaptiveBeamPanel.Program.LogStart("ToggleOverlay _overlay=" + _overlay);
             if (!_overlay)
             {
                 _overlay = true;
+                ShowInTaskbar = false;
                 FormBorderStyle = FormBorderStyle.None;
                 MaximizeBox = false;
                 MinimizeBox = false;
@@ -615,7 +713,7 @@ namespace AdaptiveBeamPanel
                 {
                     _overlayBar = new Label
                     {
-                        Text = "F7 隐藏  ·  Esc 隐藏",
+                        Text = (_overlayKey != null && _overlayKey.SelectedIndex >= 0 ? _overlayKey.Text : "F6") + " 隐藏  ·  Esc 隐藏",
                         ForeColor = Color.FromArgb(150, 160, 175),
                         Location = new Point(18, 8),
                         AutoSize = true
@@ -638,7 +736,8 @@ namespace AdaptiveBeamPanel
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            if (keyData == Keys.F7)
+            if (_overlayKey != null && _overlayKey.SelectedIndex >= 0 &&
+                keyData == OverlayKeys[Math.Max(0, Math.Min(OverlayKeys.Length - 1, _overlayKey.SelectedIndex))])
             {
                 ToggleOverlay();
                 return true;
@@ -654,7 +753,9 @@ namespace AdaptiveBeamPanel
         private void PollOverlayHotkey()
         {
             // global hotkey: works while the game has focus
-            bool down = (NativeGetKeyState(0x76) & 0x8000) != 0;   // VK_F7
+            if (_overlayKey == null) return;
+            int idx = Math.Max(0, Math.Min(OverlayKeys.Length - 1, _overlayKey.SelectedIndex));
+            bool down = (NativeGetKeyState((int)OverlayKeys[idx]) & 0x8000) != 0;
             if (down && !_f7WasDown) ToggleOverlay();
             _f7WasDown = down;
         }
@@ -724,6 +825,16 @@ namespace AdaptiveBeamPanel
                     return;
                 }
                 _status.Text = "插件已安装/更新：" + src + "\r\n重启游戏后生效。";
+                try
+                {
+                    // put a copy of the panel next to the plugin so the plugin can start it
+                    // automatically on the next game launch
+                    var self = Application.ExecutablePath;
+                    var panelCopy = Path.Combine(dir, "BeamPanel.exe");
+                    if (!string.Equals(Path.GetFullPath(self), Path.GetFullPath(panelCopy), StringComparison.OrdinalIgnoreCase))
+                        File.Copy(self, panelCopy, true);
+                }
+                catch { }
                 Refresh_();
             }
             catch (Exception ex)
@@ -769,7 +880,7 @@ namespace AdaptiveBeamPanel
             Location = new Point(scr.Left + (scr.Width - w) / 2, scr.Top + (int)(scr.Height * 0.76));
             Size = new Size(w, h);
 
-            Controls.Add(new Panel
+            Controls.Add(new System.Windows.Forms.Panel
             {
                 Location = new Point(0, 0),
                 Size = new Size(6, h),
@@ -822,17 +933,37 @@ namespace AdaptiveBeamPanel
     internal static class Program
     {
         [STAThread]
-        public static void Main()
+        internal static void LogStart(string s)
         {
-            bool created;
-            using (var mutex = new System.Threading.Mutex(true, "ETS2AdaptiveBeamPanel_v1", out created))
+            try
             {
-                if (!created) return;   // already running: the plugin started it
-                Application.EnableVisualStyles();
-                Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new Panel());
-                GC.KeepAlive(mutex);
+                var p = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(Application.ExecutablePath), "panel-start.log");
+                System.IO.File.AppendAllText(p, DateTime.Now.ToString("HH:mm:ss.fff ") + s + "\r\n");
             }
+            catch { }
+        }
+
+        public static void Main(string[] args)        {
+            bool wantOverlay = args != null && Array.IndexOf(args, "--overlay") >= 0;
+            LogStart("main start overlay=" + wantOverlay);
+            AppDomain.CurrentDomain.UnhandledException += (s, e) => LogStart("UNHANDLED: " + e.ExceptionObject);
+            Application.ThreadException += (s, e) => LogStart("UI EXCEPTION: " + e.Exception);
+
+            bool created;
+            var showEvent = new System.Threading.EventWaitHandle(
+                false, System.Threading.EventResetMode.AutoReset, "ETS2AdaptiveBeamPanel_Show", out created);
+            if (!created)
+            {
+                LogStart("already running -> signal toggle");
+                showEvent.Set();
+                return;
+            }
+            LogStart("first instance, creating form");
+
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new Panel(wantOverlay, showEvent));
+            GC.KeepAlive(showEvent);
         }
     }
 }

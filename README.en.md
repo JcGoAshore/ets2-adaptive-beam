@@ -49,7 +49,7 @@ Copy `plugin/ETS2AdaptiveBeam.dll` into:
 
 | Hotkey | Action |
 |---|---|
-| **F7** | show / hide the in-game settings overlay (borderless, on top of the game; Esc also hides) |
+| **F6** | show / hide the in-game settings overlay (default F6, configurable; Esc also hides) |
 | **F8** | enable / disable following (configurable) |
 | **F9** | re-calibrate (after changing truck, save or switching to a bus) |
 
@@ -83,12 +83,12 @@ panel=           ; path to the panel exe, launched automatically when the game s
 
 `panel/BeamPanel.exe`:
 
-- **F7 in-game overlay**: no alt-tabbing, the panel appears on top of the game
+- **In-game overlay on hotkey** (default F6, configurable): the panel only appears when you press it
 - deflection / smoothing sliders, hotkey recording (press the key to bind)
 - **Steering calibration**: auto-detects the steering field offset (works with any scs-telemetry build)
 - **Test toast**: verifies that the notification overlay works
 - read-only test mode, one-click re-calibration, live log, install/uninstall
-- starts with the game, exits with the game, single instance
+- exits with the game, single instance
 
 ## How it works (all values verified on the live game)
 

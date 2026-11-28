@@ -48,6 +48,8 @@ static int    g_hotkey = VK_F8;
 static int    g_recalKey = VK_F9;
 static int    g_dryrun = 0;
 static int    g_steerOffset = kSteerOffset;   // detected by the panel's steering calibration
+static int    g_panelKey = VK_F6;            // opens the settings overlay
+static bool   g_panelKeyDown = false;
 static int    g_groupsMask = 0x1F;   // bit0 low, bit1 high, bit2 front aux, bit3 roof, bit4 front-roof
 static int    g_verbose = 1;
 static bool   g_wasEnabled = true;
@@ -253,16 +255,19 @@ static void ScanGroups(std::vector<unsigned long long>& out)
                 for (unsigned long long off = kRangeOff; off + 12 <= size; off += 4)
                 {
                     float angle = *(const float*)(p + off + 4);
-                    if (!(angle >= 20.0f && angle <= 170.0f)) continue;
                     float aspect = *(const float*)(p + off + 8);
-                    float a = aspect < 0 ? -aspect : aspect;
-                    if (!(a >= 0.2f && a <= 9.0f)) continue;
                     float range = *(const float*)(p + off);
-                    if (!(range >= 25.0f && range <= 600.0f)) continue;
+                    float absAspect = aspect < 0 ? -aspect : aspect;
+
+                    // stock head-lights (exactly 65 / 2) match even without the neighbour check
+                    bool strict = (angle == 65.0f && aspect == 2.0f && range >= 40.0f && range <= 400.0f);
+                    bool relaxed = (angle >= 20.0f && angle <= 170.0f) && (absAspect >= 0.2f && absAspect <= 9.0f) &&
+                                   (range >= 25.0f && range <= 600.0f);
+                    if (!strict && !relaxed) continue;
+
                     unsigned long long gb = base + off - kRangeOff;
                     if (!GroupLooksLikeBeam(gb)) continue;
-                    // require the following group as well, which kills most false positives
-                    if (!GroupLooksLikeBeam(gb + (unsigned long long)kGroupStride)) continue;
+                    if (!strict && !GroupLooksLikeBeam(gb + (unsigned long long)kGroupStride)) continue;
                     out.push_back(gb);
                     if ((int)out.size() >= kMaxGroups) break;
                 }
@@ -528,13 +533,28 @@ static float ReadSteering()
 // registered one through the panel itself.
 static void LaunchPanelIfConfigured()
 {
-    char path[MAX_PATH] = { 0 };
-    GetPrivateProfileStringA("beam", "panel", "", path, MAX_PATH, g_ini);
-    if (!path[0]) return;
-    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return;
-    Log("launching panel: %s", path);
-    HINSTANCE r = ShellExecuteA(NULL, "open", path, NULL, NULL, SW_SHOWNORMAL);
-    if ((INT_PTR)r <= 32) Log("panel launch failed (%lld)", (long long)r);
+    char exe[MAX_PATH] = { 0 };
+    GetModuleFileNameA(g_self, exe, MAX_PATH);
+    char* slash = strrchr(exe, '\\');
+    if (slash) *slash = 0;
+
+    char cands[4][MAX_PATH];
+    ZeroMemory(cands, sizeof(cands));
+    GetPrivateProfileStringA("beam", "panel", "", cands[0], MAX_PATH, g_ini);
+    sprintf_s(cands[1], MAX_PATH, "%s\\BeamPanel.exe", exe);
+    sprintf_s(cands[2], MAX_PATH, "%s\\..\\BeamPanel.exe", exe);
+    sprintf_s(cands[3], MAX_PATH, "%s\\..\\..\\..\\..\\BeamPanel.exe", exe);
+
+    for (int i = 0; i < 4; i++)
+    {
+        if (!cands[i][0]) continue;
+        if (GetFileAttributesA(cands[i]) == INVALID_FILE_ATTRIBUTES) continue;
+        Log("launching panel: %s", cands[i]);
+        HINSTANCE r = ShellExecuteA(NULL, "open", cands[i], "--overlay", NULL, SW_SHOWNORMAL);
+        if ((INT_PTR)r > 32) return;
+        Log("panel launch failed (%lld)", (long long)r);
+    }
+    Log("panel not found (no panel= in ini, no BeamPanel.exe next to the plugin)");
 }
 
 static DWORD WINAPI Worker(LPVOID)
@@ -542,10 +562,18 @@ static DWORD WINAPI Worker(LPVOID)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     Log("plugin thread started (pid=%lu)", GetCurrentProcessId());
     Sleep(8000);   // let the game finish loading before touching anything
-    LaunchPanelIfConfigured();
+    // the settings panel is opened on demand by the hotkey below, not automatically
     int fails = 0;
     while (InterlockedCompareExchange(&g_run, 1, 1))
     {
+        bool panelDown = (GetAsyncKeyState(g_panelKey) & 0x8000) != 0;
+        if (panelDown && !g_panelKeyDown)
+        {
+            Log("panel hotkey pressed");
+            LaunchPanelIfConfigured();
+        }
+        g_panelKeyDown = panelDown;
+
         if (GetAsyncKeyState(g_hotkey) & 0x8000)
         {
             g_enabled = !g_enabled;
@@ -608,6 +636,7 @@ static DWORD WINAPI Worker(LPVOID)
             // leave the follow loop so the outer loop can toggle / recalibrate
             if (GetAsyncKeyState(g_hotkey) & 0x8000) break;
             if (GetAsyncKeyState(g_recalKey) & 0x8000) break;
+            if (GetAsyncKeyState(g_panelKey) & 0x8000) break;   // let the outer loop open the panel
 
             if (GetTickCount() - lastReload > 1000)
             {
@@ -667,6 +696,7 @@ static void ReloadIfChanged()
     g_recalKey = GetPrivateProfileIntA("beam", "recalhotkey", g_recalKey, g_ini);
     g_dryrun = ReadIniBool("dryrun", g_dryrun) ? 1 : 0;
     g_groupsMask = ReadGroupsMask();
+    g_panelKey = GetPrivateProfileIntA("beam", "panelkey", g_panelKey, g_ini);
     int so = GetPrivateProfileIntA("beam", "steer_offset", g_steerOffset, g_ini);
     if (so >= 0 && so <= 16380 && (so % 4) == 0) g_steerOffset = so;
     if (GetPrivateProfileIntA("beam", "recalnow", 0, g_ini) != 0)
