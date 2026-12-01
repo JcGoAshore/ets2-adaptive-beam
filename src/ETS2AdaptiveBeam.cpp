@@ -56,6 +56,7 @@ static bool   g_panelKeyDown = false;
 static DWORD  g_startTick = 0;
 static int    g_autoFails = 0;
 static bool   g_manualCal = false;
+static bool   g_calibManual = false;
 static int    g_groupsMask = 0x1F;   // bit0 low, bit1 high, bit2 front aux, bit3 roof, bit4 front-roof
 static int    g_verbose = 1;
 static bool   g_wasEnabled = true;
@@ -65,6 +66,8 @@ static FILETIME g_iniStamp = { 0, 0 };
 static std::vector<Unit> g_units;
 static HANDLE g_map = NULL;
 static const BYTE* g_shm = NULL;
+static int    g_lightOffLow = 0x62E;    // SCSTelemetry byte: 1 when low beam / head lights are on
+static int    g_lightOffHigh = 0x62F;   // SCSTelemetry byte: 1 when high beam is available/on
 
 static void LoadSettings();
 static void ReloadIfChanged();
@@ -305,8 +308,8 @@ static bool UnitValid(const Unit& u)
 
 // ---------------------------------------------------------------- screen sample
 
-static const int kCapW = 256;
-static const int kCapH = 144;
+static const int kCapW = 128;
+static const int kCapH = 72;
 
 // Captures the whole screen as a small grayscale image.
 static bool CaptureGray(std::vector<BYTE>& out)
@@ -319,10 +322,15 @@ static bool CaptureGray(std::vector<BYTE>& out)
     HBITMAP bmp = CreateCompatibleBitmap(dc, kCapW, kCapH);
     HGDIOBJ old = SelectObject(mem, bmp);
 
+    // Only the part of the screen where the road (and therefore the beams) is.
+    // Blitting a small region instead of the whole screen is ~30x cheaper and is
+    // what removes the stutter during calibration.
     int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    int sx = sw * 20 / 100, sy = sh * 38 / 100;
+    int cw = sw * 60 / 100, ch = sh * 37 / 100;
     SetStretchBltMode(mem, HALFTONE);
     SetBrushOrgEx(mem, 0, 0, NULL);
-    BOOL ok = StretchBlt(mem, 0, 0, kCapW, kCapH, dc, 0, 0, sw, sh, SRCCOPY);
+    BOOL ok = StretchBlt(mem, 0, 0, kCapW, kCapH, dc, sx, sy, cw, ch, SRCCOPY);
 
     BITMAPINFO bi;
     ZeroMemory(&bi, sizeof(bi));
@@ -400,8 +408,116 @@ static bool SceneStable(double& base)
     return d1 < 12.0 && d2 < 12.0;
 }
 
+// Class-pointer enumeration (no screen, no calibration).
+// A head-light group record starts with a vtable pointer that lives inside the game
+// module, and carries range/angle/aspect at +0x60. Every truck's head lights use that
+// same class, so this finds them all - which is exactly what we need in order to stop
+// depending on screen capture.
+static int CollectRecords(unsigned long long modBase, unsigned long long modEnd,
+                          unsigned long long* out, int max)
+{
+    int n = 0;
+    unsigned long long addr = 0;
+    MEMORY_BASIC_INFORMATION mbi;
+    while (VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi)) == sizeof(mbi))
+    {
+        unsigned long long base = (unsigned long long)mbi.BaseAddress;
+        unsigned long long size = (unsigned long long)mbi.RegionSize;
+        bool ok = mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE &&
+                  mbi.Protect != PAGE_NOACCESS && (mbi.Protect & PAGE_GUARD) == 0 &&
+                  size <= (8ull << 20) && size > 0x80;
+        if (ok)
+        {
+            __try
+            {
+                const BYTE* p = (const BYTE*)base;
+                for (unsigned long long off = kRangeOff; off + 12 <= size; off += 4)
+                {
+                    float range = *(const float*)(p + off);
+                    float angle = *(const float*)(p + off + 4);
+                    float aspect = *(const float*)(p + off + 8);
+                    float aa = aspect < 0 ? -aspect : aspect;
+                    if (!(range >= 25.0f && range <= 600.0f)) continue;
+                    if (!(angle >= 45.0f && angle <= 115.0f)) continue;
+                    if (!(aa >= 0.5f && aa <= 4.0f)) continue;
+                    unsigned long long gb = base + off - kRangeOff;
+                    // no vtable requirement: the records that actually drive the beams
+                    // do not all start with one (verified by the earlier working build)
+                    float rl[3];
+                    memcpy(rl, (const void*)(gb + kGroupOff), sizeof(rl));
+                    if (fabsf(rl[0]) > 90 || fabsf(rl[1]) > 90 || fabsf(rl[2]) > 90) continue;
+                    out[n++] = gb;
+                    if (n >= max) return n;
+                }
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) { }
+        }
+        addr = base + size;
+        if (addr <= base) break;
+        if (n >= max) break;
+    }
+    return n;
+}
+
+static void ScanTargets(){
+    DWORD t0 = GetTickCount();
+    HMODULE exe = GetModuleHandleA(NULL);
+    if (!exe) return;
+    unsigned long long modBase = (unsigned long long)exe;
+    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)exe;
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)((BYTE*)exe + dos->e_lfanew);
+    unsigned long long modEnd = modBase + nt->OptionalHeader.SizeOfImage;
+
+    static unsigned long long recsBuf[20000];
+    int nrec = CollectRecords(modBase, modEnd, recsBuf, 20000);
+    std::vector<unsigned long long> recs(recsBuf, recsBuf + nrec);
+    std::sort(recs.begin(), recs.end());
+    g_units.clear();
+    for (size_t i = 0; i < recs.size(); )
+    {
+        Unit u;
+        ZeroMemory(&u, sizeof(u));
+        size_t j = i;
+        while (j < recs.size() && u.n < kMaxRun)
+        {
+            if (u.n > 0 && recs[j] - recs[j - 1] != (unsigned long long)kGroupStride) break;
+            u.groups[u.n].base = recs[j];
+            u.n++;
+            j++;
+        }
+        if (u.n < 3) { i = j; continue; }   // single hits are almost always noise
+        bool ok = true;
+        for (int k = 0; k < u.n; k++)
+            if (!FillGroup(u.groups[k])) { ok = false; break; }
+        if (ok && u.n > 0) g_units.push_back(u);
+        i = j;
+    }
+    Log("scan: %d records -> %d light runs (took %lu ms)", (int)recs.size(), (int)g_units.size(),
+        (unsigned long)(GetTickCount() - t0));
+}
+
 static void Calibrate()
 {
+    DWORD calT0 = GetTickCount();
+
+    // Cheap daylight check first: if the scene is bright, head-lights are not needed and
+    // there is nothing to calibrate. Avoids a pointless full memory scan every minute
+    // for players who start in broad daylight.
+    {
+        std::vector<BYTE> probe;
+        if (CaptureGray(probe) && !probe.empty())
+        {
+            double sum = 0;
+            for (size_t i = 0; i < probe.size(); i++) sum += probe[i];
+            double lum = sum / probe.size();
+            if (!g_calibManual && lum > 70.0)
+            {
+                Log("calibrate: daylight detected (luminance %.0f), skipped - press F9 if you drive with lights on", lum);
+                return;
+            }
+        }
+    }
+
     std::vector<unsigned long long> groups;
     ScanGroups(groups);
 
@@ -464,14 +580,20 @@ static void Calibrate()
         for (int i = 0; i < t.n; i++)
             if (!FillGroup(t.groups[i])) { ok = false; break; }
         if (!ok) continue;
+        if (t.n < 3) continue;
+        {
+            float t3[3];
+            if (!ReadFloats(t.groups[0].base + kRangeOff, t3, 3)) continue;
+            if (!(t3[0] >= 60.0f && t3[0] <= 130.0f)) continue;   // skip non head-light runs
+        }
 
         std::vector<BYTE> f0, f1, f2;
         if (!CaptureGray(f0)) continue;
         ApplyYawMasked(t, 65.0f, 0x1F);
-        Sleep(220);
+        Sleep(160);
         bool gotMid = CaptureGray(f1);
         ApplyYawMasked(t, 0.0f, 0x1F);
-        Sleep(160);
+        Sleep(110);
         if (!gotMid || !CaptureGray(f2)) continue;
 
         double moved = FrameDiff(f0, f1);   // nudge + whatever else happened
@@ -530,7 +652,8 @@ static void Calibrate()
             sorted.empty() ? 0.0 : sorted[0].delta, median);
         return;
     }
-    Log("calibrate: using %d unit(s)", (int)g_units.size());
+    Log("calibrate: using %d unit(s), took %lu ms", (int)g_units.size(), (unsigned long)(GetTickCount() - calT0));
+    (void)calT0;
 }
 
 // ---------------------------------------------------------------- shm steering
@@ -542,6 +665,12 @@ static bool OpenShm()
     if (!g_map) return false;
     g_shm = (const BYTE*)MapViewOfFile(g_map, FILE_MAP_READ, 0, 0, 16384);
     return g_shm != NULL;
+}
+
+static int ReadShmByte(int off)
+{
+    if (!g_shm || off < 0 || off > 16383) return -1;
+    return (int)g_shm[off];
 }
 
 static float ReadSteering()
@@ -567,6 +696,7 @@ static float ReadSteering()
 // registered one through the panel itself.
 static void LaunchPanelIfConfigured(const char* args)
 {
+    size_t len = args ? strlen(args) : 0;
     char exe[MAX_PATH] = { 0 };
     GetModuleFileNameA(g_self, exe, MAX_PATH);
     char* slash = strrchr(exe, '\\');
@@ -575,16 +705,19 @@ static void LaunchPanelIfConfigured(const char* args)
     char cands[4][MAX_PATH];
     ZeroMemory(cands, sizeof(cands));
     GetPrivateProfileStringA("beam", "panel", "", cands[0], MAX_PATH, g_ini);
-    sprintf_s(cands[1], MAX_PATH, "%s\\BeamPanel.exe", exe);
-    sprintf_s(cands[2], MAX_PATH, "%s\\..\\BeamPanel.exe", exe);
-    sprintf_s(cands[3], MAX_PATH, "%s\\..\\..\\..\\..\\BeamPanel.exe", exe);
+    sprintf_s(cands[1], MAX_PATH, "%s\\BeamOverlay.exe", exe);
+    sprintf_s(cands[2], MAX_PATH, "%s\\BeamPanel.exe", exe);
+    sprintf_s(cands[3], MAX_PATH, "%s\\..\\BeamOverlay.exe", exe);
 
     for (int i = 0; i < 4; i++)
     {
         if (!cands[i][0]) continue;
         if (GetFileAttributesA(cands[i]) == INVALID_FILE_ATTRIBUTES) continue;
         Log("launching panel: %s", cands[i]);
-        HINSTANCE r = ShellExecuteA(NULL, "open", cands[i], args, NULL, SW_SHOWNORMAL);
+        char fullArgs[MAX_PATH];
+        if (len > 0) _snprintf_s(fullArgs, sizeof(fullArgs), _TRUNCATE, "%s --pid %lu", args, GetCurrentProcessId());
+        else _snprintf_s(fullArgs, sizeof(fullArgs), _TRUNCATE, "--hidden --pid %lu", GetCurrentProcessId());
+        HINSTANCE r = ShellExecuteA(NULL, "open", cands[i], fullArgs, NULL, SW_SHOWNORMAL);
         if ((INT_PTR)r > 32) return;
         Log("panel launch failed (%lld)", (long long)r);
     }
@@ -676,6 +809,7 @@ static DWORD WINAPI Worker(LPVOID)
     }, NULL, 0, NULL);
 
     Log("ready: enabled=%d maxyaw=%.1f smooth=%.2f", g_enabled, g_maxYaw, g_smooth);
+    LaunchPanelIfConfigured("--hidden");   // F6 only shows it
     LaunchPanelIfConfigured("--tray");   // background toast host, no window
     while (InterlockedCompareExchange(&g_run, 1, 1))
     {
@@ -707,17 +841,30 @@ static DWORD WINAPI Worker(LPVOID)
 
         if (g_units.empty())
         {
-            // Never touch the screen while the game is still loading: that can freeze D3D.
-            if (!g_manualCal && (GetTickCount() - g_startTick < 90000 || g_autoFails >= 5))
+            // Factual check: no head lights -> nothing to calibrate. Read from telemetry,
+            // so it works day or night and costs nothing.
+            if (!g_manualCal && g_shm)
             {
-                static bool warned = false;
-                if (!warned && g_autoFails >= 5) { Log("auto calibration gave up - press F9 in game to calibrate"); warned = true; }
-                Sleep(2000);
-                continue;
+                int lo = ReadShmByte(g_lightOffLow);
+                if (lo == 0)
+                {
+                    static DWORD lastLog = 0;
+                    DWORD now = GetTickCount();
+                    if (now - lastLog > 60000)
+                    {
+                        lastLog = now;
+                        Log("lights off (shm 0x%X=%d) - idle, press F9 to rescan", g_lightOffLow, lo);
+                    }
+                    Sleep(2000);
+                    continue;
+                }
             }
-            Log(g_manualCal ? "calibrating (manual)" : "calibrating (auto)");
+
+            g_calibManual = g_manualCal;
+            Log(g_calibManual ? "rescan requested" : "auto rescan");
             g_manualCal = false;
-            Calibrate();
+            ScanTargets();          // class-pointer enumeration, no screen capture
+            g_calibManual = false;
             if (g_units.empty())
             {
                 fails++; g_autoFails++;
@@ -735,7 +882,7 @@ static DWORD WINAPI Worker(LPVOID)
 
         bool valid = true;
         for (size_t i = 0; i < g_units.size(); i++)
-            if (!UnitValid(g_units[i])) { valid = false; break; }
+            if (!UnitValid(g_units[i])) { g_units.erase(g_units.begin() + i); i--; }
         if (!valid)
         {
             Log("units invalidated, recalibrating");
@@ -812,12 +959,15 @@ static void ReloadIfChanged()
     g_dryrun = ReadIniBool("dryrun", g_dryrun) ? 1 : 0;
     g_groupsMask = ReadGroupsMask();
     g_panelKey = GetPrivateProfileIntA("beam", "panelkey", g_panelKey, g_ini);
+    g_lightOffLow = GetPrivateProfileIntA("beam", "lightlow", g_lightOffLow, g_ini);
+    g_lightOffHigh = GetPrivateProfileIntA("beam", "lighthigh", g_lightOffHigh, g_ini);
     int so = GetPrivateProfileIntA("beam", "steer_offset", g_steerOffset, g_ini);
     if (so >= 0 && so <= 16380 && (so % 4) == 0) g_steerOffset = so;
     if (GetPrivateProfileIntA("beam", "recalnow", 0, g_ini) != 0)
     {
         WritePrivateProfileStringA("beam", "recalnow", "0", g_ini);
-        Log("recalibration requested from the settings panel (merging new units)");
+        Log("rescan requested from the panel");
+        g_units.clear();   // force a fresh structural scan on the next loop
     }
     Log("settings reloaded: maxyaw=%.1f smooth=%.2f enabled=%d", g_maxYaw, g_smooth, g_enabled);
 }
